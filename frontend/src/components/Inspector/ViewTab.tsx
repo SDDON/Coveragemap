@@ -49,6 +49,7 @@ export const ViewTab: React.FC<ViewTabProps> = ({
 }) => {
   const [triageFilter, setTriageFilter] = useState<TriageFilter>('all');
   const [activeMatchIdx, setActiveMatchIdx] = useState<number>(0);
+  const [copiedReport, setCopiedReport] = useState<boolean>(false);
 
   const passedCount = nodes.filter(n => n.data?.test_status === 'Passed').length;
   const parentNodes = nodes.filter(n => n.data?.hasChildren);
@@ -133,6 +134,100 @@ export const ViewTab: React.FC<ViewTabProps> = ({
 
   const showResultDrawer = trimmedQuery.length > 0 || triageFilter !== 'all';
 
+  const handleCopyQaReport = useCallback(async () => {
+    const scopeParts: string[] = [];
+    if (filterText) scopeParts.push(`#${filterText}`);
+    if (trimmedQuery) scopeParts.push(`"${trimmedQuery}"`);
+    const scopeText = scopeParts.length > 0 ? scopeParts.join(' · ') : t.qaReport.allScope;
+    const pct = triageCounts.total > 0 ? Math.round((triageCounts.Passed / triageCounts.total) * 100) : 0;
+
+    const formatNodeDisplay = (nd: CoverageNode): string => {
+      const parentNode = nd.parentId ? nodes.find(p => p.id === nd.parentId) : null;
+      const baseName = parentNode
+        ? `${parentNode.data?.name || parentNode.id} › ${nd.data?.name || nd.id}`
+        : (nd.data?.name || nd.id);
+      return `[${nd.data?.label || 'Node'}] ${baseName}`;
+    };
+
+    const failedNodes = queryMatchedNodes.filter(n => getEffectiveStatus(n) === 'Failed');
+    const blockedNodes = queryMatchedNodes.filter(n => getEffectiveStatus(n) === 'Blocked');
+    const modifiedNodes = queryMatchedNodes.filter(n => isNodeModified(n));
+
+    const lines: string[] = [
+      t.qaReport.reportTitle,
+      `${t.qaReport.scopeLabel} ${scopeText}`,
+      t.qaReport.summaryLine(
+        triageCounts.total,
+        triageCounts.Passed,
+        triageCounts.Failed,
+        triageCounts.Blocked,
+        triageCounts.Untested,
+        pct
+      ),
+      '',
+      t.qaReport.failedHeading(failedNodes.length),
+    ];
+
+    if (failedNodes.length === 0) {
+      lines.push(t.qaReport.noneItem);
+    } else {
+      for (const nd of failedNodes) {
+        const cl = Array.isArray(nd.data?.properties?.checklist) ? nd.data!.properties!.checklist! : [];
+        const clPart = cl.length > 0
+          ? ` ${t.qaReport.checklistSummary(
+              cl.filter(c => c.status === 'Passed').length,
+              cl.filter(c => c.status === 'Failed').length,
+              cl.length
+            )}`
+          : '';
+        lines.push(`- 🔴 **${formatNodeDisplay(nd)}**${clPart}`);
+      }
+    }
+
+    lines.push('', t.qaReport.blockedHeading(blockedNodes.length));
+    if (blockedNodes.length === 0) {
+      lines.push(t.qaReport.noneItem);
+    } else {
+      for (const nd of blockedNodes) {
+        const reason = String(nd.data?.override_reason || nd.data?.properties?.override_reason || '').trim();
+        const reasonPart = reason ? ` ${t.qaReport.overrideNote(reason)}` : '';
+        lines.push(`- 🟡 **${formatNodeDisplay(nd)}**${reasonPart}`);
+      }
+    }
+
+    if (modifiedNodes.length > 0) {
+      lines.push('', t.qaReport.modifiedHeading(modifiedNodes.length));
+      for (const nd of modifiedNodes) {
+        const note = String(nd.data?.properties?.modified_note || nd.data?.modified_note || '').trim();
+        const notePart = note ? ` ${t.qaReport.modifiedNote(note)}` : '';
+        lines.push(`- ✨ **${formatNodeDisplay(nd)}**${notePart}`);
+      }
+    }
+
+    const reportMarkdown = lines.join('\n');
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(reportMarkdown);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = reportMarkdown;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = reportMarkdown;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    setCopiedReport(true);
+    setTimeout(() => setCopiedReport(false), 2000);
+  }, [filterText, trimmedQuery, triageCounts, nodes, queryMatchedNodes, getEffectiveStatus]);
+
   const jumpToMatchAt = (index: number, openEdit = false) => {
     if (filteredResultNodes.length === 0) return;
     const safeIdx = ((index % filteredResultNodes.length) + filteredResultNodes.length) % filteredResultNodes.length;
@@ -177,11 +272,32 @@ export const ViewTab: React.FC<ViewTabProps> = ({
           {t.inspector.filterGraph}
           <span className="info-icon-wrapper" data-tooltip-id="app-tooltip" data-tooltip-content={t.tooltip.filterGraph}>?</span>
         </label>
-        <div className="metrics" style={{ marginBottom: '8px', fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-          {t.inspector.passedNodes}{' '}
-          <span className="metrics-passed-count" style={{ fontWeight: 'bold', color: 'var(--status-passed-text)' }}>
-            {passedCount}
+        <div className="metrics" style={{ marginBottom: '8px', fontSize: '0.85rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+          <span>
+            {t.inspector.passedNodes}{' '}
+            <span className="metrics-passed-count" style={{ fontWeight: 'bold', color: 'var(--status-passed-text)' }}>
+              {passedCount}
+            </span>
           </span>
+          <button
+            type="button"
+            data-testid="copy-qa-report-btn"
+            title={t.qaReport.copyTitle}
+            onClick={() => { void handleCopyQaReport(); }}
+            style={{
+              padding: '4px 8px',
+              fontSize: '0.75rem',
+              fontWeight: 600,
+              color: copiedReport ? '#166534' : '#1e293b',
+              backgroundColor: copiedReport ? '#dcfce7' : '#f8fafc',
+              border: copiedReport ? '1px solid #86efac' : '1px solid #cbd5e1',
+              borderRadius: '6px',
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {copiedReport ? t.qaReport.copiedBtn : t.qaReport.copyBtn}
+          </button>
         </div>
         <select
           id="filterGraph"

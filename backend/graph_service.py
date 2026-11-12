@@ -437,6 +437,12 @@ def create_node(session, node_data: NodeCreate) -> str:
     return record["id"]
 
 def update_node(session, node_id: str, node_data: NodeUpdate):
+    if node_data.name is not None and node_data.name.strip():
+        dup_query = "MATCH (n) WHERE n.name = $name AND elementId(n) <> $id RETURN elementId(n) AS id LIMIT 1"
+        dup_rec = session.run(dup_query, name=node_data.name, id=node_id).single()
+        if dup_rec and hasattr(dup_rec, "get") and dup_rec.get("id"):
+            raise ValueError("중복된 이름입니다. 기존 노드를 재사용하시거나, 구분하려면 해시태그를 붙여주세요 (예: 타이틀 화면 #상점)")
+
     set_clauses = []
     params = {"id": node_id}
     
@@ -507,6 +513,63 @@ def update_node(session, node_id: str, node_data: NodeUpdate):
 
 # 순환 의존(잘못 모델링된 Depends_On 루프 등)에서도 무한 반복하지 않도록 하는 전파 스텝 상한
 MAX_PROPAGATION_STEPS = 1000
+CONTAINS_EDGE_TYPES = ("CONTAINS", "HAS")
+
+
+def _check_contains_hierarchy_invariants(
+    session,
+    source_id: str,
+    target_id: str,
+    edge_type: str,
+    exclude_edge_id: Optional[str] = None,
+):
+    """
+    AI_IMPLEMENTATION_SPEC §5 Rule 6.1(단일 부모) 및 Rule 6.2(최대 중첩 깊이 = 1, 비-전역 컨테이너) 검증:
+    1) 전역(is_global='true') 노드는 포함(Contains/Has) 계층의 부모 또는 자식이 될 수 없습니다.
+    2) 대상(target) 노드는 오직 하나의 상위 컨테이너에만 속할 수 있습니다 (Single Parent).
+    3) 출발(source) 노드가 이미 다른 컨테이너의 자식이거나, 대상(target) 노드가 이미 자식을 보유한 컨테이너이면
+       2단계 이상 중첩(Max Depth > 1) 또는 상호 포함 순환이 되므로 차단합니다.
+    """
+    if str(edge_type).upper() not in CONTAINS_EDGE_TYPES:
+        return
+
+    hierarchy_query = """
+    MATCH (source), (target)
+    WHERE elementId(source) = $source_id AND elementId(target) = $target_id
+    OPTIONAL MATCH (other_parent)-[in_r]->(target)
+    WHERE toUpper(type(in_r)) IN ['CONTAINS', 'HAS']
+      AND coalesce(toLower(toString(other_parent.is_global)), 'false') <> 'true'
+      AND ($exclude_edge_id IS NULL OR elementId(in_r) <> $exclude_edge_id)
+    OPTIONAL MATCH (grandparent)-[gp_r]->(source)
+    WHERE toUpper(type(gp_r)) IN ['CONTAINS', 'HAS']
+      AND coalesce(toLower(toString(grandparent.is_global)), 'false') <> 'true'
+      AND ($exclude_edge_id IS NULL OR elementId(gp_r) <> $exclude_edge_id)
+    OPTIONAL MATCH (target)-[ch_r]->(grandchild)
+    WHERE toUpper(type(ch_r)) IN ['CONTAINS', 'HAS']
+      AND coalesce(toLower(toString(grandchild.is_global)), 'false') <> 'true'
+      AND ($exclude_edge_id IS NULL OR elementId(ch_r) <> $exclude_edge_id)
+    RETURN (
+        coalesce(toLower(toString(source.is_global)), 'false') = 'true'
+        OR coalesce(toLower(toString(target.is_global)), 'false') = 'true'
+    ) AS contains_global_violation,
+    count(DISTINCT in_r) > 0 AS multi_parent_violation,
+    (count(DISTINCT gp_r) > 0 OR count(DISTINCT ch_r) > 0) AS max_depth_violation
+    """
+    rec = session.run(
+        hierarchy_query,
+        source_id=source_id,
+        target_id=target_id,
+        exclude_edge_id=exclude_edge_id,
+    ).single()
+    if not rec or not hasattr(rec, "get"):
+        return
+
+    if rec.get("contains_global_violation") is True:
+        raise ValueError("전역(Global) 노드는 부모-자식 포함(Contains/Has) 계층으로 연결할 수 없습니다.")
+    if rec.get("multi_parent_violation") is True:
+        raise ValueError("다중 부모 위반(Single Parent): 대상 노드가 이미 다른 상위 컨테이너에 포함되어 있습니다.")
+    if rec.get("max_depth_violation") is True:
+        raise ValueError("최대 중첩 깊이 초과(Max Depth = 1): 이미 하위 노드를 가진 컨테이너나 다른 컨테이너의 자식 노드에는 포함(Contains/Has) 관계를 중첩할 수 없습니다.")
 
 
 def _check_dependency_cycle_and_self_loop(session, source_id: str, target_id: str, edge_type: str, exclude_edge_id: Optional[str] = None):
@@ -561,7 +624,25 @@ def _dependent_targets(session, node_id: str) -> List[str]:
     return [d["next_id"] for d in list(downstream_recs)]
 
 
-def _order_by_dependencies(session, node_ids: List[str]) -> List[str]:
+def _cached_dependent_targets(
+    session,
+    node_id: str,
+    dep_cache: Optional[Dict[str, List[str]]] = None,
+) -> List[str]:
+    """단일 전파 패스 동안 노드별 하류 의존 타겟 조회를 메모이제이션하여 O(|Q|^2) N+1 DB 왕복을 방지합니다."""
+    if dep_cache is not None and node_id in dep_cache:
+        return dep_cache[node_id]
+    targets = _dependent_targets(session, node_id)
+    if dep_cache is not None:
+        dep_cache[node_id] = targets
+    return targets
+
+
+def _order_by_dependencies(
+    session,
+    node_ids: List[str],
+    dep_cache: Optional[Dict[str, List[str]]] = None,
+) -> List[str]:
     """
     node_ids 목록 중에서 선행 노드가 후행 노드보다 먼저 오도록 위상 정렬합니다.
     (예: [comp, tc2] 중 tc2 -> comp 의존이 있다면 tc2가 comp보다 앞에 오도록 정렬)
@@ -573,7 +654,7 @@ def _order_by_dependencies(session, node_ids: List[str]) -> List[str]:
     in_degrees = {nid: 0 for nid in node_ids}
 
     for nid in node_ids:
-        targets = set(_dependent_targets(session, nid)) & id_set
+        targets = set(_cached_dependent_targets(session, nid, dep_cache)) & id_set
         for tgt in targets:
             in_degrees[tgt] = in_degrees.get(tgt, 0) + 1
 
@@ -591,7 +672,8 @@ def _run_propagation(session, start_ids: List[str], exclude: Optional[set] = Non
     - exclude: 사용자가 방금 직접 마킹한 노드 — 순환이 있어도 사용자의 입력을 덮어쓰지 않습니다.
     """
     exclude = exclude or set()
-    ordered_starts = _order_by_dependencies(session, start_ids)
+    dep_cache: Dict[str, List[str]] = {}
+    ordered_starts = _order_by_dependencies(session, start_ids, dep_cache=dep_cache)
     queue = collections.deque(ordered_starts)
     queued = set(ordered_starts)
     processed = set()
@@ -603,7 +685,7 @@ def _run_propagation(session, start_ids: List[str], exclude: Optional[set] = Non
             for idx, candidate in enumerate(queue):
                 is_downstream_of_queue = False
                 for other in queue:
-                    if other != candidate and candidate in _dependent_targets(session, other):
+                    if other != candidate and candidate in _cached_dependent_targets(session, other, dep_cache):
                         is_downstream_of_queue = True
                         break
                 if not is_downstream_of_queue:
@@ -624,7 +706,7 @@ def _run_propagation(session, start_ids: List[str], exclude: Optional[set] = Non
         processed.add(nid)
         # allow_global=False를 전달하여 전역 노드 및 수동 고정 노드에서 전파를 즉시 중단합니다.
         if _recalc_single_node_status(session, nid, allow_global=False):
-            for nxt in _dependent_targets(session, nid):
+            for nxt in _cached_dependent_targets(session, nid, dep_cache):
                 if nxt not in queued and nxt not in exclude and nxt not in processed:
                     queue.append(nxt)
                     queued.add(nxt)
@@ -732,8 +814,9 @@ def delete_node(session, node_id: str):
         _recalc_target_node_status(session, t_id)
 
 def create_edge(session, edge_data: EdgeCreate) -> str:
-    # 1. 셀프 루프 및 의존성 순환 검사
+    # 1. 셀프 루프, 의존성 순환 및 Contains/Has 계층 불변식 검사
     _check_dependency_cycle_and_self_loop(session, edge_data.source, edge_data.target, edge_data.type)
+    _check_contains_hierarchy_invariants(session, edge_data.source, edge_data.target, edge_data.type)
 
     # 2. Return 엣지 가중치 0 보장 및 속성 정제
     clean_props = sanitize_edge_properties(edge_data.properties)
@@ -799,11 +882,24 @@ def update_edge(session, edge_id: str, edge_data: EdgeUpdate) -> str:
     if getattr(edge_data, "type", None) is not None:
         # 기존 관계 타입(type(r))과 요청된 타입이 동일하면 불필요한 삭제·재생성(ID 변경)을 생략하고 속성만 갱신합니다.
         type_check = session.run(
-            "MATCH ()-[r]->() WHERE elementId(r) = $id RETURN type(r) AS rel_type",
+            "MATCH (a)-[r]->(b) WHERE elementId(r) = $id RETURN elementId(a) AS source_id, elementId(b) AS target_id, type(r) AS rel_type",
             id=edge_id
         ).single()
         existing_type = type_check.get("rel_type") if type_check and hasattr(type_check, "get") else None
         if not isinstance(existing_type, str) or existing_type.lower() != edge_data.type.lower():
+            if (
+                str(edge_data.type).upper() in CONTAINS_EDGE_TYPES
+                and type_check
+                and hasattr(type_check, "get")
+                and type_check.get("source_id")
+                and type_check.get("target_id")
+            ):
+                _check_dependency_cycle_and_self_loop(
+                    session, type_check["source_id"], type_check["target_id"], edge_data.type, exclude_edge_id=edge_id
+                )
+                _check_contains_hierarchy_invariants(
+                    session, type_check["source_id"], type_check["target_id"], edge_data.type, exclude_edge_id=edge_id
+                )
             query = f"""
             MATCH (a)-[r]->(b) WHERE elementId(r) = $id
             CREATE (a)-[r2:`{edge_data.type}`]->(b)
@@ -900,8 +996,84 @@ CLONE_STRIP_PROP_KEYS = {
     "description",
     "is_manual_override", "override_reason",
     "is_modified", "modified_note", "modified_at", "acknowledged_at",
-    "x", "y",
+    "x", "y", "layout_x", "layout_y", "is_collapsed",
 }
+
+
+def save_node_positions(
+    session,
+    positions: List[Any],
+    reset: bool = False,
+    node_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    루트 노드의 수동 배치 좌표(layout_x, layout_y) 및 컨테이너 접힘 상태(is_collapsed)를 Neo4j에 영속화합니다.
+    - reset=True일 때는 저장된 layout_x, layout_y를 제거하여 다음 로드/정렬 시 ELK 계층 정렬을 따르도록 합니다.
+    """
+    reset_count = 0
+    if reset:
+        if node_ids:
+            rec = session.run(
+                """
+                MATCH (n)
+                WHERE elementId(n) IN $node_ids OR n.id IN $node_ids
+                REMOVE n.layout_x, n.layout_y
+                RETURN count(n) AS cnt
+                """,
+                node_ids=list(node_ids),
+            ).single()
+        else:
+            rec = session.run(
+                """
+                MATCH (n)
+                WHERE n.layout_x IS NOT NULL OR n.layout_y IS NOT NULL
+                REMOVE n.layout_x, n.layout_y
+                RETURN count(n) AS cnt
+                """
+            ).single()
+        if rec and hasattr(rec, "get") and isinstance(rec.get("cnt"), int):
+            reset_count = rec["cnt"]
+
+    updated_count = 0
+    if positions:
+        batch_items = []
+        for p in positions:
+            p_id = p.get("id") if isinstance(p, dict) else getattr(p, "id", None)
+            if not p_id:
+                continue
+            x_val = p.get("x") if isinstance(p, dict) else getattr(p, "x", None)
+            y_val = p.get("y") if isinstance(p, dict) else getattr(p, "y", None)
+            col_val = p.get("is_collapsed") if isinstance(p, dict) else getattr(p, "is_collapsed", None)
+            batch_items.append({
+                "id": str(p_id),
+                "has_x": x_val is not None,
+                "x": float(x_val) if x_val is not None else None,
+                "has_y": y_val is not None,
+                "y": float(y_val) if y_val is not None else None,
+                "has_collapsed": col_val is not None,
+                "is_collapsed": bool(col_val) if col_val is not None else None,
+            })
+        if batch_items:
+            rec = session.run(
+                """
+                UNWIND $items AS item
+                MATCH (n)
+                WHERE elementId(n) = item.id OR n.id = item.id
+                SET n.layout_x = CASE WHEN item.has_x THEN item.x ELSE n.layout_x END,
+                    n.layout_y = CASE WHEN item.has_y THEN item.y ELSE n.layout_y END,
+                    n.is_collapsed = CASE WHEN item.has_collapsed THEN item.is_collapsed ELSE n.is_collapsed END
+                RETURN count(n) AS updated_count
+                """,
+                items=batch_items,
+            ).single()
+            if rec and hasattr(rec, "get") and isinstance(rec.get("updated_count"), int):
+                updated_count = rec["updated_count"]
+
+    return {
+        "status": "success",
+        "updated_count": updated_count,
+        "reset_count": reset_count,
+    }
 
 
 def _normalize_clone_tag(tag: Optional[str]) -> str:
@@ -1533,10 +1705,12 @@ def get_next_test_targets(session) -> List[NextTestTarget]:
     """
     query = """
     MATCH (n)
-    WHERE coalesce(n.is_global, 'false') <> 'true'
+    WHERE coalesce(toLower(toString(n.is_global)), 'false') <> 'true'
       AND coalesce(n.test_status, 'Untested') = 'Untested'
     OPTIONAL MATCH (src)-[r]->(n)
     WHERE toUpper(type(r)) <> 'RETURN'
+      AND coalesce(toLower(toString(src.is_global)), 'false') <> 'true'
+      AND coalesce(toLower(toString(r.is_badge_attachment)), 'false') <> 'true'
     WITH n, collect(CASE WHEN r IS NOT NULL THEN {
         status: CASE
             WHEN toUpper(type(r)) IN ['DEPENDS_ON', 'TESTS'] AND NOT coalesce(r.test_status, 'Untested') IN ['Failed', 'Blocked']

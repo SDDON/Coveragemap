@@ -32,6 +32,12 @@ ALL_TOOLS = [
     ("get_coverage", {}),
     ("mark_node_modified", {"node_id": "n1"}),
     ("acknowledge_node", {"node_id": "n1"}),
+    ("update_node", {"node_id": "n1", "name": "UpdatedLogin"}),
+    ("update_edge", {"edge_id": "e1", "action": "Click"}),
+    ("clone_node", {"node_id": "n1", "tag": "#Copy"}),
+    ("list_presets", {}),
+    ("load_preset", {"preset_id": "minimal_e2e", "clean": False}),
+    ("save_preset", {"preset_id": "my_preset", "name": "My Preset"}),
 ]
 
 MUTATING_TOOLS = [
@@ -43,11 +49,20 @@ MUTATING_TOOLS = [
     ("delete_edge", {"edge_id": "e1"}),
     ("mark_node_modified", {"node_id": "n1"}),
     ("acknowledge_node", {"node_id": "n1"}),
+    ("update_node", {"node_id": "n1", "name": "UpdatedLogin"}),
+    ("update_edge", {"edge_id": "e1", "action": "Click"}),
+    ("clone_node", {"node_id": "n1", "tag": "#Copy"}),
+    ("load_preset", {"preset_id": "minimal_e2e", "clean": False}),
+    ("save_preset", {"preset_id": "my_preset", "name": "My Preset"}),
 ]
 
 SUCCESS_KEYWORDS = [
     "생성 완료",
     "삭제 완료",
+    "수정 완료",
+    "복제 완료",
+    "로드 완료",
+    "저장 완료",
     "처리 완료",
     "검증 완료",
     "스펙 변경(Modified) 마킹 완료",
@@ -284,6 +299,99 @@ def test_malformed_backend_responses():
 
         res4 = asyncio.run(server.call_tool("get_next_test_targets", {}))
         assert "Error: 백엔드 응답 형식이 올바르지 않습니다" in res4[0].text
+
+
+def test_new_copilot_tools_checklist_edge_clone_and_presets():
+    """Verify update_node (checklist append/update + domain), update_edge, clone_node, mark_node_modified(note), and preset tools."""
+    captured_puts = []
+    captured_posts = []
+
+    def fake_get(url):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/api/presets" in url:
+            resp.json.return_value = [
+                {"id": "minimal_e2e", "name": "Minimal", "node_count": 3, "edge_count": 2, "is_protected": True}
+            ]
+        else:
+            resp.json.return_value = {
+                "id": "n1",
+                "name": "상점 팝업",
+                "properties": {
+                    "is_global": "false",
+                    "checklist": [{"id": "chk_1", "text": "Dimmed 클릭 닫힘", "status": "Untested"}],
+                },
+            }
+        return resp
+
+    def fake_put(url, json=None):
+        captured_puts.append((url, json))
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"status": "success", "new_id": "e_retyped"}
+        return resp
+
+    def fake_post(url, json=None):
+        captured_posts.append((url, json))
+        resp = MagicMock()
+        resp.status_code = 200
+        if "/clone" in url:
+            resp.json.return_value = {
+                "cloned_root_id": "n_clone",
+                "cloned_node_ids": ["n_clone", "c_clone"],
+                "cloned_edge_ids": ["e_clone"],
+                "name": "상점 팝업 #이벤트",
+            }
+        elif "/load" in url:
+            resp.json.return_value = {"nodes_created": 3, "edges_created": 2, "backup_preset_id": "_autobackup_1"}
+        elif url.endswith("/api/presets"):
+            resp.json.return_value = {"preset_id": "my_p", "name": "My Preset", "node_count": 3, "edge_count": 2}
+        else:
+            resp.json.return_value = {"status": "success"}
+        return resp
+
+    with patch("httpx.Client.get", side_effect=fake_get), \
+         patch("httpx.Client.put", side_effect=fake_put), \
+         patch("httpx.Client.post", side_effect=fake_post):
+
+        # 1. update_node: append checklist + update existing item status + set domain while preserving is_global
+        res_upd = asyncio.run(server.call_tool("update_node", {
+            "node_id": "n1",
+            "domain": "상점",
+            "append_checklist": ["ESC 닫힘 확인"],
+            "update_checklist_item": {"target": "chk_1", "status": "Passed"},
+        }))
+        assert "노드 수정 완료" in res_upd[0].text
+        put_props = captured_puts[0][1]["properties"]
+        assert put_props["is_global"] == "false"
+        assert put_props["domain"] == "상점"
+        assert len(put_props["checklist"]) == 2
+        assert put_props["checklist"][0]["status"] == "Passed"
+        assert put_props["checklist"][1]["text"] == "ESC 닫힘 확인"
+
+        # 2. update_edge
+        res_edge = asyncio.run(server.call_tool("update_edge", {
+            "edge_id": "e1",
+            "type": "Return",
+            "action": "닫기 터치",
+        }))
+        assert "엣지 수정 완료" in res_edge[0].text
+        assert "e_retyped" in res_edge[0].text
+
+        # 3. clone_node & mark_node_modified(note)
+        res_clone = asyncio.run(server.call_tool("clone_node", {"node_id": "n1", "tag": "#이벤트"}))
+        assert "노드 복제 완료" in res_clone[0].text
+        res_mod = asyncio.run(server.call_tool("mark_node_modified", {"node_id": "n1", "note": "가격 개편"}))
+        assert "가격 개편" in res_mod[0].text
+        assert captured_posts[-1][1] == {"note": "가격 개편"}
+
+        # 4. preset tools
+        res_list = asyncio.run(server.call_tool("list_presets", {}))
+        assert "[기본 보호]" in res_list[0].text
+        res_load = asyncio.run(server.call_tool("load_preset", {"preset_id": "minimal_e2e", "clean": True}))
+        assert "프리셋 로드 완료" in res_load[0].text
+        res_save = asyncio.run(server.call_tool("save_preset", {"preset_id": "my_p", "name": "My Preset"}))
+        assert "프리셋 저장 완료" in res_save[0].text
 
 
 if __name__ == "__main__":

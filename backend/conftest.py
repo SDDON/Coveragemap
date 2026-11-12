@@ -28,6 +28,14 @@ def make_recalc_aware_session(primary_record):
         result = MagicMock()
         if "has_cycle" in query:
             result.single.return_value = {"has_cycle": False}
+        elif "contains_global_violation" in query:
+            result.single.return_value = {
+                "contains_global_violation": False,
+                "multi_parent_violation": False,
+                "max_depth_violation": False,
+            }
+        elif "AND elementId(n) <> $id RETURN elementId(n)" in query:
+            result.single.return_value = None
         elif RECALC_QUERY_MARKER in query:
             result.single.return_value = {
                 "current_status": "Untested",

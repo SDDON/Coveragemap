@@ -67,13 +67,13 @@ graph LR
 
 ### 2.1. 계층별 책임 분리 (Separation of Concerns)
 1. **Neo4j (Data Layer)**:
-   - 노드, 엣지, 프로퍼티(`name`, `label`, `aliases`, `test_status`, `is_global`, `description`, `issue_link`, `override_reason`)의 영속성 저장.
+   - 노드, 엣지, 프로퍼티(`name`, `label`, `aliases`, `domain`, `test_status`, `is_global`, `description`, `checklist`, `override_reason`, `is_modified`, `layout_x`, `layout_y`, `is_collapsed`)의 영속성 저장.
 2. **NetworkX (Logical Computation)**:
    - 다중 출발지 BFS 서브그래프 추출 (`max_depth` 탐색), 루프 감지, 루트 원인 역추적(Root Cause Backtracking).
 3. **React Flow & ELK.js (Presentation Layer)**:
-   - 계층형 오토레이아웃(`getLayoutedElements`), 부모-자식 서브플로우 렌더링, 순수 CSS 기반 Focus+Context 딤 처리.
+   - 계층형 오토레이아웃(`getLayoutedElements`) 및 루트 수동 배치 좌표(`layout_x`, `layout_y`)/부모 접힘 상태(`is_collapsed`) 복원, 부모-자식 서브플로우 렌더링, 순수 CSS 기반 Focus+Context 딤 처리.
 4. **MCP Server & E2E (Agent Layer)**:
-   - AI 에이전트가 그래프를 직접 제어하고 회귀 검증을 수행하는 인터페이스.
+   - AI 에이전트가 그래프를 직접 제어하고 회귀 검증을 수행하는 인터페이스 (`create_node`/`update_node`/`clone_node`/`create_edge`/`update_edge`/`create_path`/`list_presets`/`load_preset`/`save_preset` 등). 백엔드의 단조 증가 리비전(`GET /api/health` 내 `graph_revision`)을 통해 MCP 외부 변경 시 유휴 브라우저 캔버스가 자동으로 동기화됩니다.
    - **Zero-Script Node Inspection 정책**: AI 에이전트는 노드의 전역 여부(`is_global`), 체크리스트(`checklist`), 진입/진출 엣지 및 부모-자식 계층을 파악할 때 별도 터미널 스크립트로 Neo4j를 우회 조회하지 않고, 반드시 MCP `get_node_details` 도구(`GET /api/nodes/{id}/details`) 및 확장된 `find_node`(`label`, `is_global`, `include_details` 필터 지원)를 통해 조회해야 합니다.
 
 ---
@@ -136,7 +136,7 @@ UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= 
 - **선-후행 의존성 (`Depends_On`)**: 선행 TC가 `Failed` 또는 `Blocked`로 전이되면 후행 TC는 자동으로 `Blocked(🟡)`로 전파됩니다.
 - **컴포넌트 자동 롤업**: 타겟 컴포넌트에 연결된 모든 `Tests` 관계의 TC가 `Passed`이면 컴포넌트는 `Passed(🟢)`로 자동 승격됩니다.
 - **수동 차단(Manual Blocked) 지원**: 외부 요인으로 인한 차단 시 Edit Node 패널에서 수동으로 `Blocked` 지정이 가능하며 필수 사유(`override_reason`)를 기록합니다.
-- **인지 부하 완화를 위한 B안(노드 내부 체크리스트) 일원화 및 외부 문서 링크(`issue_link`) 조합 원칙**: 화면 내 수십 개 TC로 인한 그래프 폭발(Graph Clutter)과 중복 입력란 혼선을 방지하기 위해, 기존 Edit 패널의 `'Verification Guide (Description)'` 자유 텍스트 입력란은 제거하고 노드 내부 `properties.checklist`(**세부 체크리스트**)와 `issue_link`로 일원화합니다(글로벌 배지 `.badge-tooltip` 호버 시에도 `checklist` 항목들과 상태 아이콘 `⚪`/`🟢`/`🔴`/`🟡`, `issue_link`를 우선 표시하며, 레거시 데이터 호환을 위해 `checklist`가 없을 때만 기존 `description`을 폴백 표시하고 저장 시 보존). 확인할 검증 항목이 길어지거나 복잡한 경우에는 `issue_link`를 통해 전통적인 테이블(스프레드시트) 형태의 테스트 문서와 조합하여 사용하는 것이 권장됩니다.
+- **인지 부하 완화를 위한 B안(노드 내부 체크리스트) 일원화 원칙**: 화면 내 수십 개 TC로 인한 그래프 폭발(Graph Clutter)과 중복 입력란 혼선을 방지하기 위해, 기존 Edit 패널의 `'Verification Guide (Description)'` 자유 텍스트 입력란 및 `issue_link` 필드는 제거하고 노드 내부 `properties.checklist`(**세부 체크리스트**)로 일원화합니다(글로벌 배지 `.badge-tooltip` 호버 시에도 `checklist` 항목들과 상태 아이콘 `⚪`/`🟢`/`🔴`/`🟡`를 우선 표시하며, 레거시 데이터 호환을 위해 `checklist`가 없을 때만 기존 `description`을 폴백 표시하고 저장 시 보존). 상세 정형 사양서는 QA 대화 참고 자료로 활용합니다.
 
 ### 3.6. 상태 합성 및 전파 엔진 세부 규칙
 - **백엔드/프론트엔드 동기화**: 백엔드(`backend/graph_service.py`의 `compute_synthesized_status` 및 `_run_propagation`)와 프론트엔드(`frontend/src/statusPropagation.ts`)가 동일한 합성 규칙을 공유합니다. 프론트엔드는 낙관적 업데이트 후 경량 엔드포인트 `GET /api/node-statuses`(`{elementId: test_status}`)로 서버 결과와 재동기화하여 레이아웃 점프와 줌 초기화를 방지합니다(Rule 3).
@@ -176,7 +176,7 @@ UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= 
 - **리소스 뱃지(LangKey, Sound 등)**: 결함이 발생해도 화면 전환 자체는 동작하므로 다음 노드를 `Blocked`시키지 않고, 해당 노드에만 **주의(⚠️ 앰버 테두리)** 및 동적 결함 칩을 표시합니다.
 - **글로벌 배지 인터랙션 및 화면 단위 다국어 스코프 감사**:
   - 배지 호버 시 캔버스 중앙에 글로벌 노드를 강제 소환(Teleportation)하거나 카메라 뷰포트를 이동시키지 않으며, 포털 가이드 툴팁(`app-tooltip`)과 기존 노출 노드의 외곽선 하이라이트(`.hovered-global-neighbor`)만 제공합니다.
-  - 부모 `Screen` 선택 시 Inspector의 `[🌐 이 화면 다국어 검증 모드]`(`GET /api/qa/audit-cross-cutting?aspect=Localization&scope_root_id=...`)를 통해 해당 화면과 하위 자식 컴포넌트 범위만 Focus+Context로 집중 감사할 수 있습니다 (세부 5대 문자 세트 위험군 가이드는 [docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md) 6장 참조).
+  - 전역 다국어/사운드/네트워크 관점의 영향도 탐색은 우측 `Globals` 탭의 다중 전역 노드 Impact Overlay(최대 5슬롯 OR/AND 필터 및 격리 보기)로 일원화하며, 에이전트/API 레벨에서는 `GET /api/qa/audit-cross-cutting?aspect=Localization&scope_root_id=...`(MCP `audit_cross_cutting`)를 통해 특정 화면과 하위 자식 컴포넌트 범위의 커버리지 감사를 수행합니다 (세부 5대 문자 세트 위험군 가이드는 [docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md) 6장 참조).
 
 ### 4.4. 변경 영향도 강조 및 수정 전파 (Change Impact Ripple Highlight)
 - **배경 및 목적**: 개발팀의 기획/UI 변경이 발생했을 때, 테스터가 재검증(Regression) 범위를 즉각 인지할 수 있도록 수정된 노드 및 후속 영향 경로를 시각적으로 강조합니다 ([docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md Section 7](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md#7-변경-영향도-강조-및-수정-전파-기능-change-impact-ripple-highlight) 참조).

@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { api } from '../api/client';
 import { t } from '../locales/koKR';
 
 interface PresetItem {
@@ -8,6 +9,7 @@ interface PresetItem {
   node_count: number;
   edge_count: number;
   created_at: string;
+  is_protected?: boolean;
 }
 
 interface PresetManagerModalProps {
@@ -35,6 +37,7 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
   const [saveName, setSaveName] = useState('');
   const [saveDesc, setSaveDesc] = useState('');
   const [saving, setSaving] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const regularPresets = presets.filter((p) => !p.id.startsWith('_autobackup_'));
   const backupPresets = presets.filter((p) => p.id.startsWith('_autobackup_'));
@@ -50,9 +53,7 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
   const fetchPresets = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/presets');
-      if (!res.ok) throw new Error(t.preset.listLoadFailed);
-      const data = await res.json();
+      const data = await api.presets.listPresets();
       setPresets(data);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
@@ -68,15 +69,7 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
       setErrorMsg(null);
       setSuccessMsg(null);
 
-      const res = await fetch(`/api/presets/${encodeURIComponent(presetId)}/load?clean=${cleanLoad}`, {
-        method: 'POST'
-      });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || t.preset.loadFailed);
-      }
-      
-      const result = await res.json();
+      const result = await api.presets.loadPreset(presetId, cleanLoad);
       setSuccessMsg(t.preset.loadSuccess(presetId, result.nodes_created, result.edges_created));
       
       // Trigger parent graph refresh
@@ -104,19 +97,11 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
     try {
       setSaving(true);
       setErrorMsg(null);
-      const res = await fetch('/api/presets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: saveId.trim(),
-          name: saveName.trim(),
-          description: saveDesc.trim()
-        })
+      await api.presets.savePreset({
+        id: saveId.trim(),
+        name: saveName.trim(),
+        description: saveDesc.trim(),
       });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.detail || t.preset.saveFailed);
-      }
       
       setSuccessMsg(t.preset.saveSuccess);
       setSaveId('');
@@ -132,8 +117,92 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
     }
   };
 
+  const handleOverwritePreset = async (preset: PresetItem) => {
+    if (!window.confirm(t.preset.overwriteConfirm(preset.name))) return;
+    try {
+      setSaving(true);
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      await api.presets.savePreset({
+        id: preset.id,
+        name: preset.name,
+        description: preset.description || '',
+      });
+      setSuccessMsg(t.preset.overwriteSuccess(preset.name));
+      await fetchPresets();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message || t.preset.saveError);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeletePreset = async (preset: PresetItem) => {
+    if (!window.confirm(t.preset.deleteConfirm(preset.name))) return;
+    try {
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      await api.presets.deletePreset(preset.id);
+      setSuccessMsg(t.preset.deleteSuccess(preset.id));
+      await fetchPresets();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message || t.preset.deleteFailed);
+    }
+  };
+
+  const handleExportPreset = async (presetId: string) => {
+    try {
+      setErrorMsg(null);
+      const rawData = await api.presets.getPreset(presetId);
+      const blob = new Blob([JSON.stringify(rawData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${presetId}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message || t.preset.genericError);
+    }
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (!parsed || !Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
+        throw new Error(t.preset.invalidJsonFile);
+      }
+      const fallbackId = file.name.replace(/\.json$/i, '').trim() || `imported_${Date.now()}`;
+      const res = await api.presets.importPreset({
+        id: typeof parsed.id === 'string' && parsed.id.trim() ? parsed.id.trim() : fallbackId,
+        name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : fallbackId,
+        description: typeof parsed.description === 'string' ? parsed.description : '',
+        nodes: parsed.nodes as Array<Record<string, unknown>>,
+        edges: parsed.edges as Array<Record<string, unknown>>,
+      });
+      setSuccessMsg(t.preset.importSuccess(res.name));
+      await fetchPresets();
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message || t.preset.importFailed);
+    }
+  };
+
   const renderPresetCard = (preset: PresetItem) => {
     const isFeatured = preset.id === 'honkai_starrail_full_qa';
+    const isProtected = Boolean(preset.is_protected);
+    const isBackup = preset.id.startsWith('_autobackup_');
     return (
       <div
         key={preset.id}
@@ -167,6 +236,18 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
                   {t.preset.featuredBadge}
                 </span>
               )}
+              {isProtected && (
+                <span style={{
+                  padding: '2px 8px',
+                  fontSize: '0.7rem',
+                  fontWeight: 600,
+                  backgroundColor: '#f1f5f9',
+                  color: '#334155',
+                  borderRadius: '9999px'
+                }}>
+                  {t.preset.protectedBadge}
+                </span>
+              )}
               <span style={{
                 padding: '2px 8px',
                 fontSize: '0.7rem',
@@ -198,24 +279,87 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
             </div>
           </div>
 
-          <button
-            onClick={() => handleLoadPreset(preset.id)}
-            disabled={loadingPresetId !== null}
-            style={{
-              padding: '8px 16px',
-              backgroundColor: loadingPresetId === preset.id ? '#94a3b8' : '#2563eb',
-              color: '#ffffff',
-              border: 'none',
-              borderRadius: '8px',
-              fontWeight: 600,
-              fontSize: '0.875rem',
-              cursor: loadingPresetId !== null ? 'not-allowed' : 'pointer',
-              whiteSpace: 'nowrap',
-              boxShadow: '0 1px 2px rgba(37, 99, 235, 0.2)'
-            }}
-          >
-            {loadingPresetId === preset.id ? t.preset.loading : t.preset.load}
-          </button>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '6px', flexShrink: 0 }}>
+            <button
+              onClick={() => handleLoadPreset(preset.id)}
+              disabled={loadingPresetId !== null}
+              style={{
+                padding: '8px 16px',
+                backgroundColor: loadingPresetId === preset.id ? '#94a3b8' : '#2563eb',
+                color: '#ffffff',
+                border: 'none',
+                borderRadius: '8px',
+                fontWeight: 600,
+                fontSize: '0.875rem',
+                cursor: loadingPresetId !== null ? 'not-allowed' : 'pointer',
+                whiteSpace: 'nowrap',
+                boxShadow: '0 1px 2px rgba(37, 99, 235, 0.2)'
+              }}
+            >
+              {loadingPresetId === preset.id ? t.preset.loading : t.preset.load}
+            </button>
+            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                data-testid={`preset-export-${preset.id}`}
+                title={t.preset.exportTitle}
+                onClick={() => handleExportPreset(preset.id)}
+                style={{
+                  padding: '4px 8px',
+                  fontSize: '0.74rem',
+                  fontWeight: 600,
+                  backgroundColor: '#f8fafc',
+                  color: '#334155',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: '6px',
+                  cursor: 'pointer',
+                }}
+              >
+                {t.preset.exportBtn}
+              </button>
+              {!isProtected && !isBackup && (
+                <button
+                  type="button"
+                  data-testid={`preset-overwrite-${preset.id}`}
+                  title={t.preset.overwriteTitle}
+                  disabled={saving}
+                  onClick={() => handleOverwritePreset(preset)}
+                  style={{
+                    padding: '4px 8px',
+                    fontSize: '0.74rem',
+                    fontWeight: 600,
+                    backgroundColor: '#eff6ff',
+                    color: '#1d4ed8',
+                    border: '1px solid #bfdbfe',
+                    borderRadius: '6px',
+                    cursor: saving ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  {t.preset.overwriteBtn}
+                </button>
+              )}
+              {!isProtected && (
+                <button
+                  type="button"
+                  data-testid={`preset-delete-${preset.id}`}
+                  title={t.preset.deleteTitle}
+                  onClick={() => handleDeletePreset(preset)}
+                  style={{
+                    padding: '4px 8px',
+                    fontSize: '0.74rem',
+                    fontWeight: 600,
+                    backgroundColor: '#fef2f2',
+                    color: '#dc2626',
+                    border: '1px solid #fecaca',
+                    borderRadius: '6px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  {t.preset.deleteBtn}
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -326,7 +470,9 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
             padding: '12px 16px',
             backgroundColor: '#f1f5f9',
             borderRadius: '10px',
-            marginBottom: '16px'
+            marginBottom: '16px',
+            gap: '12px',
+            flexWrap: 'wrap'
           }}>
             <div>
               <label 
@@ -353,6 +499,35 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
               <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '2px', marginLeft: '24px' }}>
                 {t.preset.cleanLoadHint}
               </div>
+            </div>
+            <div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                data-testid="preset-import-input"
+                style={{ display: 'none' }}
+                onChange={handleImportFile}
+              />
+              <button
+                type="button"
+                data-testid="preset-import-btn"
+                title={t.preset.importTitle}
+                onClick={() => fileInputRef.current?.click()}
+                style={{
+                  padding: '6px 12px',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  backgroundColor: '#ffffff',
+                  color: '#1e293b',
+                  border: '1.5px solid #cbd5e1',
+                  borderRadius: '8px',
+                  cursor: 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {t.preset.importBtn}
+              </button>
             </div>
           </div>
 

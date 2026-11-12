@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import type { Dispatch, SetStateAction, MutableRefObject } from 'react';
-import { CoverageNode, CoverageEdge, StatusName, EditFormData, RightPanelTab } from '../types';
+import { CoverageNode, CoverageEdge, StatusName, EditFormData, RightPanelTab, UndoAction, BadgeData } from '../types';
 import { api } from '../api/client';
 
 export interface UseCanvasBadgeEventsProps {
@@ -18,12 +18,14 @@ export interface UseCanvasBadgeEventsProps {
     skipStatusSync?: boolean;
     onSuccess?: (data: unknown) => void | Promise<void>;
   }) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+  pushUndo?: (action: UndoAction) => void;
   setEditFormData?: Dispatch<SetStateAction<EditFormData>>;
   setRightPanelTab?: Dispatch<SetStateAction<RightPanelTab>>;
   setIsCreatingNode?: Dispatch<SetStateAction<boolean>>;
 }
 
 export function useCanvasBadgeEvents({
+  nodesRef,
   setNodes,
   setEdges,
   selectedNode,
@@ -31,6 +33,7 @@ export function useCanvasBadgeEvents({
   setSelectedEdge,
   persist,
   executeMutation,
+  pushUndo,
   setEditFormData,
   setRightPanelTab,
   setIsCreatingNode,
@@ -89,7 +92,15 @@ export function useCanvasBadgeEvents({
       const customEvent = e as CustomEvent<{ edgeId: string; status: StatusName }>;
       const { edgeId, status } = customEvent.detail;
       if (!edgeId) return;
-      await executeMutation({
+      let prevBadgeStatus: StatusName = 'Untested';
+      for (const nd of nodesRef.current) {
+        const b = nd.data?.badges?.find(bd => bd.edgeId === edgeId);
+        if (b?.test_status) {
+          prevBadgeStatus = b.test_status;
+          break;
+        }
+      }
+      const res = await executeMutation({
         actionName: 'mark badge status',
         optimisticUpdate: () => {
           setEdges(eds => eds.map(edge => (edge.id === edgeId ? { ...edge, data: { ...edge.data, test_status: status } } : edge)));
@@ -112,11 +123,27 @@ export function useCanvasBadgeEvents({
           body: JSON.stringify({ test_status: status }),
         }),
       });
+      if (res.ok && pushUndo) {
+        const mappedId = (res.data as { new_id?: string } | undefined)?.new_id || edgeId;
+        pushUndo({
+          type: 'UPDATE_EDGE',
+          id: mappedId,
+          previousData: { test_status: prevBadgeStatus },
+          oldData: { test_status: prevBadgeStatus },
+        });
+      }
     };
 
     const handleToggleCollapse = (e: Event) => {
       const customEvent = e as CustomEvent<string>;
       const targetId = customEvent.detail;
+      const currentParent = nodesRef.current.find(n => n.id === targetId);
+      const nextCollapsed = !currentParent?.data?.isCollapsed;
+      if (targetId) {
+        void api.nodes.savePositions({
+          positions: [{ id: targetId, is_collapsed: nextCollapsed }],
+        }).catch(() => {});
+      }
       setNodes(nds => {
         const parentNode = nds.find(n => n.id === targetId);
         const isCollapsed = !parentNode?.data?.isCollapsed;
@@ -131,7 +158,17 @@ export function useCanvasBadgeEvents({
           if (n.id === targetId) {
             const expandedStyle = n.data?.expandedStyle || n.style;
             const nextStyle = isCollapsed ? { ...n.style, width: 280, height: 'auto', minHeight: 110 } : expandedStyle;
-            return { ...n, style: nextStyle, data: { ...n.data, isCollapsed, childSummary, expandedStyle } };
+            return {
+              ...n,
+              style: nextStyle,
+              data: {
+                ...n.data,
+                isCollapsed,
+                childSummary,
+                expandedStyle,
+                properties: { ...(n.data?.properties || {}), is_collapsed: isCollapsed },
+              },
+            };
           }
           if (n.parentId === targetId) return { ...n, hidden: isCollapsed };
           return n;
@@ -141,6 +178,16 @@ export function useCanvasBadgeEvents({
 
     const handleToggleCollapseAll = (e: Event) => {
       const customEvent = e as CustomEvent<{ collapsed?: boolean } | undefined>;
+      const currentParents = nodesRef.current.filter(n => n.data?.hasChildren);
+      if (currentParents.length > 0) {
+        const nextAllCollapsed =
+          typeof customEvent.detail?.collapsed === 'boolean'
+            ? customEvent.detail.collapsed
+            : !currentParents.every(p => p.data?.isCollapsed);
+        void api.nodes.savePositions({
+          positions: currentParents.map(p => ({ id: p.id, is_collapsed: nextAllCollapsed })),
+        }).catch(() => {});
+      }
       setNodes(nds => {
         const parentNodes = nds.filter(n => n.data?.hasChildren);
         if (parentNodes.length === 0) return nds;
@@ -165,7 +212,13 @@ export function useCanvasBadgeEvents({
             return {
               ...n,
               style: nextStyle,
-              data: { ...n.data, isCollapsed: shouldCollapse, childSummary, expandedStyle },
+              data: {
+                ...n.data,
+                isCollapsed: shouldCollapse,
+                childSummary,
+                expandedStyle,
+                properties: { ...(n.data?.properties || {}), is_collapsed: shouldCollapse },
+              },
             };
           }
           if (n.parentId && parentIds.has(n.parentId)) {
@@ -178,9 +231,19 @@ export function useCanvasBadgeEvents({
 
     const handleDeleteBadge = async (e: Event) => {
       const customEvent = e as CustomEvent<{ nodeId: string; edgeId: string }>;
-      const { edgeId } = customEvent.detail;
+      const { nodeId, edgeId } = customEvent.detail;
       if (!edgeId) return;
-      await executeMutation({
+      let capturedHostId = nodeId;
+      let capturedBadge: BadgeData | undefined;
+      for (const nd of nodesRef.current) {
+        const found = nd.data?.badges?.find(b => b.edgeId === edgeId);
+        if (found) {
+          capturedHostId = nd.id;
+          capturedBadge = { ...found };
+          break;
+        }
+      }
+      const res = await executeMutation({
         actionName: 'delete badge',
         optimisticUpdate: () => {
           setEdges(eds => eds.filter(edge => edge.id !== edgeId));
@@ -194,6 +257,23 @@ export function useCanvasBadgeEvents({
           method: 'DELETE',
         }),
       });
+      if (res.ok && pushUndo && capturedBadge && capturedHostId) {
+        pushUndo({
+          type: 'DELETE_EDGE',
+          id: edgeId,
+          edgeData: {
+            source: capturedBadge.edgeSource || capturedHostId,
+            target: capturedBadge.edgeTarget || capturedBadge.id,
+            type: capturedBadge.edgeType || 'Depends_On',
+            test_status: capturedBadge.test_status || 'Untested',
+            properties: {},
+          },
+          badgeRestore: {
+            hostNodeId: capturedHostId,
+            badge: capturedBadge,
+          },
+        });
+      }
     };
 
     const handleHoverGlobal = (e: Event) => {
@@ -218,7 +298,7 @@ export function useCanvasBadgeEvents({
       window.removeEventListener('hoverGlobalBadge', handleHoverGlobal);
       window.removeEventListener('unhoverGlobalBadge', handleUnhoverGlobal);
     };
-  }, [executeMutation, persist, setNodes, setEdges, setSelectedNode, setSelectedEdge, setEditFormData, setRightPanelTab, setIsCreatingNode]);
+  }, [nodesRef, executeMutation, persist, pushUndo, setNodes, setEdges, setSelectedNode, setSelectedEdge, setEditFormData, setRightPanelTab, setIsCreatingNode]);
 
   return {
     hoveredGlobalBadgeId,

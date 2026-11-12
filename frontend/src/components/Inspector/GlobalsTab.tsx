@@ -113,6 +113,8 @@ export const GlobalsTab: React.FC<GlobalsTabProps> = ({
               properties: mergedGlobalProps,
               edgeId: newEdgeId,
               edgeType: 'Depends_On',
+              edgeSource: selectedNode.id,
+              edgeTarget: g.id,
               test_status: 'Untested' as const,
             },
           ];

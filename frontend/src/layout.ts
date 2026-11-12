@@ -104,8 +104,19 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
         const row = Math.floor(i / COLS);
         const childData = child.data as CoverageNodeData | undefined;
         const childBadgesCount = childData?.badges?.length || 0;
+        const checklistCount = Array.isArray(childData?.properties?.checklist)
+          ? childData!.properties!.checklist!.length
+          : 0;
+        const isChildModified =
+          childData?.is_modified === true ||
+          childData?.properties?.is_modified === true ||
+          childData?.properties?.is_modified === 'true';
+        const aliasesCount = Array.isArray(childData?.aliases) ? childData!.aliases!.length : 0;
+        const extraChecklistH = checklistCount > 0 ? 34 : 0;
+        const extraModifiedH = isChildModified ? 32 : 0;
+        const extraAliasesH = aliasesCount > 2 ? Math.ceil((aliasesCount - 2) / 3) * 24 : 0;
         // 140px base + ~40px per badge
-        const childH = 140 + (childBadgesCount * 40);
+        const childH = 140 + (childBadgesCount * 40) + extraChecklistH + extraModifiedH + extraAliasesH;
         if (childH > rowHeights[row]) {
           rowHeights[row] = childH;
         }

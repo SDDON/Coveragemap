@@ -43,9 +43,9 @@ import {
   LoadingOverlay,
 } from './components/CanvasOverlays';
 import { calculateEdgeBundling } from './utils/edgeBundling';
-import { computeDomainScope } from './utils/graphScopes';
+import { computeDomainScope, getSmartDefaultEdgeType } from './utils/graphScopes';
 import { FILTERABLE_NODE_TYPES } from './utils/constants';
-import { api } from './api/client';
+import { api, getLastLocalMutationAt } from './api/client';
 import { useUndoStack } from './hooks/useUndoStack';
 import { useImpactOverlay } from './hooks/useImpactOverlay';
 import { useGraphSync } from './hooks/useGraphSync';
@@ -161,7 +161,7 @@ export default function App() {
   });
 
   const { pushUndo } = useUndoStack({
-    setNodes, setEdges, setSelectedNode, setSelectedEdge, setEditFormData, setErrorToast,
+    nodesRef, setNodes, setEdges, setSelectedNode, setSelectedEdge, setEditFormData, setErrorToast,
     syncStatusesFromServer, unparentNodesOnContainsDelete, selectedEdge, edgesRef, selectedNodeRef,
     setPinnedFocusNodeId, triggerRefresh,
   });
@@ -180,7 +180,7 @@ export default function App() {
 
   const { hoveredGlobalBadgeId } = useCanvasBadgeEvents({
     nodesRef, setNodes, setEdges, selectedNode, setSelectedNode, setSelectedEdge, persist, executeMutation,
-    setEditFormData, setRightPanelTab, setIsCreatingNode,
+    pushUndo, setEditFormData, setRightPanelTab, setIsCreatingNode,
   });
 
   const { rootCauseScope } = useFocusContext({
@@ -190,7 +190,7 @@ export default function App() {
 
   const {
     createEdgeBetweenNodes, handleQuickCreateAndConnect, onNodesDelete, onEdgesDelete, handleDetachFromParent,
-    handleDelete, handleSaveStatus, handleUpdateEdgeStatusById, saveChecklist, handleCloneNode, handleSave,
+    handleDelete, handleSaveStatus, handleUpdateEdgeStatusById, handleReverseEdge, saveChecklist, handleCloneNode, handleSave,
   } = useGraphOperations({
     nodesRef, edgesRef, selectedNodeRef, selectedEdgeRef, editFormData, setNodes, setEdges, setSelectedNode, setSelectedEdge,
     setPinnedFocusNodeId, setActiveImpacts, pushUndo, applyLocalStatusChanges, syncStatusesFromServer, triggerRefresh, unparentNodesOnContainsDelete, setErrorToast,
@@ -401,6 +401,9 @@ export default function App() {
     return calculateEdgeBundling(Array.from(edgeMap.values()));
   }, [edges, nodesStructuralKey, nodesStatusKey, selectedEdge?.id, isCreatingNode]);
 
+  const visibleEdgesRef = useRef<CoverageEdge[]>(visibleEdges);
+  visibleEdgesRef.current = visibleEdges;
+
   const handleNodesChange = useCallback((changes: NodeChange<CoverageNode>[]) => {
     if (isCreatingNodeRef.current && changes.some(c => c.type === 'select' && c.selected)) {
       isCreatingNodeRef.current = false;
@@ -440,7 +443,22 @@ export default function App() {
   const onSelectionChange = useCallback(({ nodes: selNodes, edges: selEdges }: { nodes: CoverageNode[]; edges: CoverageEdge[] }) => {
     if (isCreatingNodeRef.current) return;
     const nextNode = selNodes.length > 0 ? selNodes[0] : null;
-    const nextEdge = selEdges.length > 0 ? selEdges[0] : null;
+    let nextEdge: CoverageEdge | null = selEdges.length > 0 ? selEdges[0] : null;
+    if (selEdges.length > 1) {
+      const selIdSet = new Set(selEdges.map(se => se.id));
+      const matchedProxy = visibleEdgesRef.current.find(ve => {
+        const uIds = ve.data?.underlyingEdgeIds;
+        return Array.isArray(uIds) && uIds.length > 1 && uIds.every(uid => selIdSet.has(uid));
+      });
+      if (matchedProxy) {
+        nextEdge = matchedProxy;
+      }
+    } else if (nextEdge) {
+      const uIds = nextEdge.data?.underlyingEdgeIds;
+      if (Array.isArray(uIds) && uIds.length === 1) {
+        nextEdge = edgesRef.current.find(re => re.id === uIds[0]) || nextEdge;
+      }
+    }
 
     if (
       !nextNode &&
@@ -472,7 +490,8 @@ export default function App() {
       setIsCreatingNode(false);
     } else if (nextEdge) {
       setEditFormData({
-        id: nextEdge.id, label: (nextEdge.label as string) || nextEdge.data?.type || 'Transition', name: '', aliases: [], description: '',
+        id: nextEdge.id, source: nextEdge.source, target: nextEdge.target,
+        label: (nextEdge.label as string) || nextEdge.data?.type || 'Transition', name: '', aliases: [], description: '',
         test_status: nextEdge.data?.test_status || 'Untested', edgeType: nextEdge.data?.type || (nextEdge.label as string) || 'Transition',
         action: nextEdge.data?.action || '', properties: { ...(nextEdge.data?.properties || {}) }, type: 'edge',
       });
@@ -498,20 +517,46 @@ export default function App() {
     return () => { mounted = false; };
   }, [graphVersion, nodesAliasesKey, fetchGlobals]);
 
+  const lastSeenRevisionRef = useRef<number | null>(null);
+  const showPresetManagerRef = useRef<boolean>(showPresetManager);
+  showPresetManagerRef.current = showPresetManager;
+
   useEffect(() => {
     let mounted = true;
-    const checkHealth = async () => {
+    const pollHealthAndRevision = async () => {
       try {
-        const ok = await api.system.checkHealth();
-        if (mounted) setHealthStatus(ok ? 'ok' : 'error');
+        const info = await api.system.fetchHealthInfo();
+        if (!mounted) return;
+        setHealthStatus(info.ok ? 'ok' : 'error');
+        if (typeof info.graphRevision === 'number') {
+          if (lastSeenRevisionRef.current === null) {
+            lastSeenRevisionRef.current = info.graphRevision;
+          } else if (info.graphRevision > lastSeenRevisionRef.current) {
+            lastSeenRevisionRef.current = info.graphRevision;
+            const recentlyMutatedLocally = Date.now() - getLastLocalMutationAt() < 4500;
+            const isBusyUI =
+              isDraggingRef.current ||
+              isCreatingNodeRef.current ||
+              showPresetManagerRef.current;
+            if (!recentlyMutatedLocally && !isBusyUI) {
+              triggerRefresh();
+            }
+          }
+        }
       } catch {
         if (mounted) setHealthStatus('error');
       }
     };
-    checkHealth();
-    const interval = setInterval(checkHealth, 30000);
-    return () => { mounted = false; clearInterval(interval); };
-  }, []);
+    void pollHealthAndRevision();
+    const interval = setInterval(pollHealthAndRevision, 5000);
+    const onWindowFocus = () => { void pollHealthAndRevision(); };
+    window.addEventListener('focus', onWindowFocus);
+    return () => {
+      mounted = false;
+      clearInterval(interval);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [triggerRefresh]);
 
   const parentNodes = useMemo(() => nodes.filter(n => n.data?.hasChildren), [nodes]);
   const allParentsCollapsed = useMemo(
@@ -717,7 +762,17 @@ export default function App() {
         isValidConnection={conn => {
           if (!conn.source || !conn.target || conn.source === conn.target) return false;
           const srcNode = nodesRef.current.find(n => n.id === conn.source);
-          return !(srcNode?.parentId && srcNode.parentId === conn.target);
+          const tgtNode = nodesRef.current.find(n => n.id === conn.target);
+          if (srcNode?.parentId && srcNode.parentId === conn.target) return false;
+          const srcGlobal = srcNode?.data?.is_global === true || String(srcNode?.data?.properties?.is_global ?? '').toLowerCase() === 'true';
+          const tgtGlobal = tgtNode?.data?.is_global === true || String(tgtNode?.data?.properties?.is_global ?? '').toLowerCase() === 'true';
+          if (srcGlobal && tgtGlobal) return false;
+          if (getSmartDefaultEdgeType(srcNode, tgtNode) === 'Contains') {
+            if (srcGlobal || tgtGlobal) return false;
+            if (tgtNode?.parentId) return false;
+            if (srcNode?.parentId || tgtNode?.data?.hasChildren) return false;
+          }
+          return true;
         }}
         nodes={renderedNodes}
         edges={renderedEdges}
@@ -727,7 +782,19 @@ export default function App() {
         onNodesDelete={onNodesDelete}
         onEdgesDelete={onEdgesDelete}
         onNodeDragStart={() => { isDraggingRef.current = true; }}
-        onNodeDragStop={() => { isDraggingRef.current = false; }}
+        onNodeDragStop={(_, node) => {
+          isDraggingRef.current = false;
+          if (node && !node.parentId && Number.isFinite(node.position?.x) && Number.isFinite(node.position?.y)) {
+            const nextX = Math.round(node.position.x * 100) / 100;
+            const nextY = Math.round(node.position.y * 100) / 100;
+            setNodes(nds => nds.map(n => (
+              n.id === node.id
+                ? { ...n, data: { ...n.data, properties: { ...(n.data?.properties || {}), layout_x: nextX, layout_y: nextY } } }
+                : n
+            )));
+            void api.nodes.savePositions({ positions: [{ id: node.id, x: nextX, y: nextY }] }).catch(() => {});
+          }
+        }}
         onConnect={onConnect}
         onNodeClick={(e, node) => {
           createSessionRef.current += 1;
@@ -739,21 +806,28 @@ export default function App() {
           if (nodesRef.current.some(n => n.selected)) {
             setNodes(nds => nds.map(n => (n.selected ? { ...n, selected: false } : n)));
           }
+          const uIds = edge.data?.underlyingEdgeIds;
+          const effectiveEdge =
+            Array.isArray(uIds) && uIds.length === 1
+              ? (edgesRef.current.find(re => re.id === uIds[0]) || edge)
+              : edge;
           createSessionRef.current += 1;
           isCreatingNodeRef.current = false;
           setSelectedNode(null);
-          setSelectedEdge(edge);
+          setSelectedEdge(effectiveEdge);
           setEditFormData({
-            id: edge.id,
-            label: (edge.label as string) || edge.data?.type || 'Transition',
+            id: effectiveEdge.id,
+            source: effectiveEdge.source,
+            target: effectiveEdge.target,
+            label: (effectiveEdge.label as string) || effectiveEdge.data?.type || 'Transition',
             name: '',
             aliases: [],
             description: '',
         
-            test_status: edge.data?.test_status || 'Untested',
-            edgeType: edge.data?.type || (edge.label as string) || 'Transition',
-            action: edge.data?.action || '',
-            properties: { ...(edge.data?.properties || {}) },
+            test_status: effectiveEdge.data?.test_status || 'Untested',
+            edgeType: effectiveEdge.data?.type || (effectiveEdge.label as string) || 'Transition',
+            action: effectiveEdge.data?.action || '',
+            properties: { ...(effectiveEdge.data?.properties || {}) },
             type: 'edge',
           });
           setIsCreatingNode(false);
@@ -852,7 +926,7 @@ export default function App() {
           pendingConnectSource={pendingConnectSource} setPendingConnectSource={setPendingConnectSource}
           blockReasonDraft={blockReasonDraft} setBlockReasonDraft={setBlockReasonDraft}
           modifiedNoteDraft={modifiedNoteDraft} setModifiedNoteDraft={setModifiedNoteDraft}
-          handleSaveStatus={handleSaveStatus} handleUpdateEdgeStatusById={handleUpdateEdgeStatusById} handleMarkModified={handleMarkModified}
+          handleSaveStatus={handleSaveStatus} handleUpdateEdgeStatusById={handleUpdateEdgeStatusById} handleReverseEdge={handleReverseEdge} handleMarkModified={handleMarkModified}
           handleAcknowledge={handleAcknowledge} handleCloneNode={handleCloneNode}
           handleDetachFromParent={handleDetachFromParent} saveChecklist={saveChecklist}
           handleDelete={handleDelete} handleSave={handleSave} setErrorToast={setErrorToast}
@@ -917,6 +991,7 @@ export default function App() {
         isOpen={showPresetManager}
         onClose={() => setShowPresetManager(false)}
         onPresetLoaded={() => {
+          nodesRef.current = [];
           setFilterText('');
           setShowAllDomains(true);
           triggerRefresh();

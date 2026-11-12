@@ -11,6 +11,16 @@ PRESETS_DIR = os.path.join(os.path.dirname(__file__), "presets")
 MAX_PRESET_FILE_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_PRESET_NODES = 5000
 MAX_PRESET_EDGES = 20000
+PROTECTED_PRESET_IDS = {
+    "honkai_starrail_full_qa",
+    "mobile_game_qa_guide_2026_10",
+    "honkai_starrail_title",
+    "minimal_e2e",
+}
+KNOWN_DOMAIN_LABELS = (
+    "Feature", "Screen", "Popup", "Component", "Content",
+    "System", "Data", "TestCase", "Node", "Modal",
+)
 
 def ensure_presets_dir():
     if not os.path.exists(PRESETS_DIR):
@@ -29,13 +39,15 @@ def list_presets() -> List[Dict[str, Any]]:
                 with open(filepath, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     preset_id = data.get("id", os.path.splitext(filename)[0])
+                    file_stem = os.path.splitext(filename)[0]
                     item = {
                         "id": preset_id,
                         "name": data.get("name", filename),
                         "description": data.get("description", ""),
                         "created_at": data.get("created_at", ""),
                         "node_count": len(data.get("nodes", [])),
-                        "edge_count": len(data.get("edges", []))
+                        "edge_count": len(data.get("edges", [])),
+                        "is_protected": (preset_id in PROTECTED_PRESET_IDS) or (file_stem in PROTECTED_PRESET_IDS),
                     }
                     if preset_id.startswith(AUTOBACKUP_PREFIX) or filename.startswith(AUTOBACKUP_PREFIX):
                         backup_presets.append(item)
@@ -193,8 +205,15 @@ def load_preset_to_neo4j(session, preset_id: str, clean: bool = False) -> Dict[s
                 RETURN elementId(n) AS elem_id
                 """
             else:
+                stale_labels = [lbl for lbl in KNOWN_DOMAIN_LABELS if lbl != label]
+                remove_labels_clause = (
+                    "REMOVE " + ", ".join(f"n:`{lbl}`" for lbl in stale_labels)
+                    if stale_labels
+                    else ""
+                )
                 query = f"""
                 MERGE (n {{id: $id}})
+                {remove_labels_clause}
                 SET n:`{label}`,
                     n.name = $name,
                     n.aliases = $aliases,
@@ -332,6 +351,8 @@ def save_current_graph_as_preset(session, preset_id: str, name: str, description
     safe_id = "".join([c if c.isalnum() or c in ("-", "_") else "_" for c in preset_id.strip()]).lower()
     if not safe_id:
         safe_id = f"preset_{int(datetime.datetime.now().timestamp())}"
+    if safe_id in PROTECTED_PRESET_IDS:
+        raise HTTPException(status_code=403, detail=f"기본 제공 샘플 프리셋('{safe_id}')은 덮어쓸 수 없습니다. 새 ID로 저장해 주세요.")
         
     full_graph = fetch_graph_from_neo4j(session)
     response_data = convert_to_response(full_graph)
@@ -418,6 +439,95 @@ def create_auto_backup(session, reason: str) -> Dict[str, Any]:
     )
     prune_auto_backups()
     return result
+
+def delete_preset(preset_id: str) -> Dict[str, Any]:
+    """사용자 생성 프리셋 또는 자동 백업 파일을 삭제합니다 (기본 샘플 프리셋은 보호)."""
+    normalized_id = (preset_id or "").strip()
+    if normalized_id.endswith(".json"):
+        normalized_id = normalized_id[:-5]
+    if normalized_id in PROTECTED_PRESET_IDS:
+        raise HTTPException(status_code=403, detail=f"기본 제공 샘플 프리셋('{normalized_id}')은 삭제할 수 없습니다.")
+
+    filepath = _resolve_preset_path(preset_id)
+    file_stem = os.path.splitext(os.path.basename(filepath))[0]
+    if file_stem in PROTECTED_PRESET_IDS:
+        raise HTTPException(status_code=403, detail=f"기본 제공 샘플 프리셋('{file_stem}')은 삭제할 수 없습니다.")
+
+    os.remove(filepath)
+    return {
+        "status": "success",
+        "deleted_preset_id": file_stem,
+    }
+
+
+def import_preset_json(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """외부 프리셋 JSON 데이터를 검증 후 PRESETS_DIR에 새 프리셋 파일로 저장합니다."""
+    ensure_presets_dir()
+
+    raw_id = str(payload.get("id") or "").strip()
+    if not raw_id:
+        raise HTTPException(status_code=400, detail="프리셋 ID가 비어 있습니다.")
+
+    safe_id = "".join([c if c.isalnum() or c in ("-", "_") else "_" for c in raw_id]).lower()
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="유효하지 않은 프리셋 ID입니다.")
+    if safe_id in PROTECTED_PRESET_IDS:
+        raise HTTPException(status_code=403, detail=f"기본 제공 샘플 프리셋('{safe_id}')은 덮어쓸 수 없습니다.")
+
+    nodes = payload.get("nodes")
+    edges = payload.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        raise HTTPException(status_code=400, detail="프리셋 JSON에는 'nodes' 및 'edges' 배열이 포함되어야 합니다.")
+    if len(nodes) > MAX_PRESET_NODES:
+        raise HTTPException(status_code=400, detail=f"프리셋 노드 수가 허용 한도({MAX_PRESET_NODES}개)를 초과했습니다.")
+    if len(edges) > MAX_PRESET_EDGES:
+        raise HTTPException(status_code=400, detail=f"프리셋 엣지 수가 허용 한도({MAX_PRESET_EDGES}개)를 초과했습니다.")
+
+    try:
+        for n in nodes:
+            if not isinstance(n, dict):
+                raise ValueError("노드 항목은 JSON 객체여야 합니다.")
+            _validate_identifier(str(n.get("label") or "Node"), "라벨")
+        for e in edges:
+            if not isinstance(e, dict):
+                raise ValueError("엣지 항목은 JSON 객체여야 합니다.")
+            _validate_identifier(str(e.get("type") or "Depends_On"), "관계 타입")
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
+
+    preset_data = {
+        "id": safe_id,
+        "name": str(payload.get("name") or safe_id).strip() or safe_id,
+        "description": str(payload.get("description") or "").strip(),
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "nodes": nodes,
+        "edges": edges,
+    }
+
+    serialized = json.dumps(preset_data, ensure_ascii=False, indent=2)
+    if len(serialized.encode("utf-8")) > MAX_PRESET_FILE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"프리셋 파일 크기가 허용 한도({MAX_PRESET_FILE_BYTES // (1024 * 1024)}MB)를 초과했습니다.",
+        )
+
+    filepath = os.path.join(PRESETS_DIR, f"{safe_id}.json")
+    real_dir = os.path.realpath(PRESETS_DIR)
+    real_file = os.path.realpath(filepath)
+    if os.path.commonpath([real_dir, real_file]) != real_dir or real_file == real_dir:
+        raise HTTPException(status_code=400, detail="유효하지 않은 프리셋 저장 경로입니다.")
+
+    with open(real_file, "w", encoding="utf-8") as f:
+        f.write(serialized)
+
+    return {
+        "status": "success",
+        "preset_id": safe_id,
+        "name": preset_data["name"],
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+    }
+
 
 def prune_auto_backups(keep: int = AUTOBACKUP_KEEP) -> List[str]:
     """오래된 자동 백업 파일을 삭제합니다. 파일명에 시각이 포함되어 있으므로 이름순 정렬 = 시간순 정렬입니다."""

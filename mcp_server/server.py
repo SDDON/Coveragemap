@@ -157,6 +157,10 @@ async def list_tools():
                         "type": "boolean",
                         "description": "전역 공통 노드(배지) 여부 (선택사항, 기본값: false)"
                     },
+                    "domain": {
+                        "type": "string",
+                        "description": "도메인 그룹 이름 (선택사항, 예: '전투', '상점', '공통 UI')"
+                    },
                     "description": {
                         "type": "string",
                         "description": "노드/기능 설명 또는 전역 배지 검증 가이드 (선택사항)"
@@ -412,6 +416,10 @@ async def list_tools():
                     "node_id": {
                         "type": "string",
                         "description": "스펙이 변경된 노드의 ID"
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "스펙 변경 사유 또는 회귀 테스트 메모 (선택사항)"
                     }
                 },
                 "required": ["node_id"]
@@ -429,6 +437,196 @@ async def list_tools():
                     }
                 },
                 "required": ["node_id"]
+            }
+        ),
+        Tool(
+            name="update_node",
+            description="기존 노드의 이름(name), 라벨(label), 별칭(aliases), 도메인(domain), 설명(description) 및 내부 체크리스트(전체 교체·항목 추가·개별 항목 상태 변경)를 수정합니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "수정할 노드의 ID"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "변경할 노드 이름 (선택사항, 중복 이름 불가)"
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "변경할 노드 라벨/유형 (선택사항, 예: Screen, Popup, Component)"
+                    },
+                    "aliases": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "교체할 별칭/태그 목록 (선택사항)"
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "설정할 도메인 그룹 이름 (빈 문자열 전달 시 해제, 선택사항)"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "변경할 노드/기능 설명 (선택사항)"
+                    },
+                    "checklist": {
+                        "type": "array",
+                        "description": "체크리스트 전체 교체용 배열 (문자열 또는 {id, text, status} 객체 배열, 선택사항)",
+                        "items": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "text": {"type": "string"},
+                                        "status": {
+                                            "type": "string",
+                                            "enum": ["Untested", "Passed", "Failed", "Blocked"]
+                                        }
+                                    },
+                                    "required": ["text"]
+                                }
+                            ]
+                        }
+                    },
+                    "append_checklist": {
+                        "type": "array",
+                        "description": "기존 체크리스트 뒤에 추가할 항목 배열 (선택사항)",
+                        "items": {
+                            "anyOf": [
+                                {"type": "string"},
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "text": {"type": "string"},
+                                        "status": {
+                                            "type": "string",
+                                            "enum": ["Untested", "Passed", "Failed", "Blocked"]
+                                        }
+                                    },
+                                    "required": ["text"]
+                                }
+                            ]
+                        }
+                    },
+                    "update_checklist_item": {
+                        "type": "object",
+                        "description": "기존 체크리스트의 특정 항목(id 또는 text 일치) 상태/문구를 개별 수정합니다 (선택사항)",
+                        "properties": {
+                            "target": {
+                                "type": "string",
+                                "description": "대상 체크리스트 항목의 id 또는 text"
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": ["Untested", "Passed", "Failed", "Blocked"]
+                            },
+                            "text": {
+                                "type": "string",
+                                "description": "수정할 체크리스트 문구 (선택사항)"
+                            }
+                        },
+                        "required": ["target"]
+                    }
+                },
+                "required": ["node_id"]
+            }
+        ),
+        Tool(
+            name="update_edge",
+            description="기존 엣지(연결)의 관계 유형(type), 트리거 액션명(action), 테스트 상태(test_status)를 수정합니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "edge_id": {
+                        "type": "string",
+                        "description": "수정할 엣지의 ID"
+                    },
+                    "type": {
+                        "type": "string",
+                        "description": "변경할 엣지 유형 (예: Transition, Return, Depends_On, Tests, Contains)"
+                    },
+                    "action": {
+                        "type": "string",
+                        "description": "변경할 트리거 액션명"
+                    },
+                    "test_status": {
+                        "type": "string",
+                        "enum": ["Untested", "Passed", "Failed", "Blocked"],
+                        "description": "변경할 테스트 상태"
+                    }
+                },
+                "required": ["edge_id"]
+            }
+        ),
+        Tool(
+            name="clone_node",
+            description="지정한 노드(및 직속 Contains/Has 자식 컴포넌트와 내부 엣지)를 새 해시태그로 일괄 복제하고 테스트 상태를 Untested로 초기화합니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "node_id": {
+                        "type": "string",
+                        "description": "복제할 원본 노드의 ID 또는 이름"
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "복제본에 부착할 구분 해시태그 (예: '#정예던전', 기본값: '#복사본')"
+                    }
+                },
+                "required": ["node_id"]
+            }
+        ),
+        Tool(
+            name="list_presets",
+            description="저장된 프리셋(샘플 데이터셋, 사용자 시나리오, 자동 백업) 목록을 조회합니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {}
+            }
+        ),
+        Tool(
+            name="load_preset",
+            description="저장된 프리셋을 현재 Neo4j 그래프에 불러옵니다 (clean=true 시 기존 데이터를 자동 백업한 뒤 교체).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "preset_id": {
+                        "type": "string",
+                        "description": "불러올 프리셋 ID"
+                    },
+                    "clean": {
+                        "type": "boolean",
+                        "description": "기존 그래프를 비우고 새로 불러올지 여부 (기본값: false 병합 모드)",
+                        "default": False
+                    }
+                },
+                "required": ["preset_id"]
+            }
+        ),
+        Tool(
+            name="save_preset",
+            description="현재 Neo4j 그래프 상태를 새 프리셋 JSON 파일로 저장합니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "preset_id": {
+                        "type": "string",
+                        "description": "저장할 프리셋 ID (영문/숫자/밑줄/하이픈)"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "프리셋 표시 이름"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "프리셋 설명 (선택사항)"
+                    }
+                },
+                "required": ["preset_id", "name"]
             }
         ),
     ]
@@ -478,6 +676,8 @@ async def call_tool(name: str, arguments: dict):
         props: dict = {}
         if "is_global" in arguments and arguments["is_global"] is not None:
             props["is_global"] = "true" if bool(arguments["is_global"]) else "false"
+        if arguments.get("domain") is not None and str(arguments["domain"]).strip():
+            props["domain"] = str(arguments["domain"]).strip()
         if "checklist" in arguments and isinstance(arguments["checklist"], list):
             props["checklist"] = _normalize_checklist(arguments["checklist"])
 
@@ -500,9 +700,6 @@ async def call_tool(name: str, arguments: dict):
         }
         if arguments.get("description") is not None:
             body["description"] = arguments["description"]
-        if arguments.get("description") is not None:
-            body["description"] = arguments["description"]
-
 
         result = _api("POST", "/api/nodes", body)
         if _is_error(result):
@@ -915,10 +1112,13 @@ async def call_tool(name: str, arguments: dict):
 
     elif name == "mark_node_modified":
         node_id = str(arguments["node_id"])
-        result = _api("POST", f"/api/nodes/{urllib.parse.quote(node_id, safe='')}/mark-modified")
+        note = arguments.get("note")
+        payload = {"note": str(note)} if note is not None else None
+        result = _api("POST", f"/api/nodes/{urllib.parse.quote(node_id, safe='')}/mark-modified", payload)
         if _is_error(result):
             return [TextContent(type="text", text=result)]
-        return [TextContent(type="text", text=f"🟠 노드 ({node_id}) 스펙 변경(Modified) 마킹 완료. 하류 영향 범위가 활성화되었습니다.")]
+        note_suffix = f" (사유: {note})" if note else ""
+        return [TextContent(type="text", text=f"🟠 노드 ({node_id}) 스펙 변경(Modified) 마킹 완료{note_suffix}. 하류 영향 범위가 활성화되었습니다.")]
 
     elif name == "acknowledge_node":
         node_id = str(arguments["node_id"])
@@ -926,6 +1126,161 @@ async def call_tool(name: str, arguments: dict):
         if _is_error(result):
             return [TextContent(type="text", text=result)]
         return [TextContent(type="text", text=f"✅ 노드 ({node_id}) 변경 확인 완료(Acknowledged). 영향 반경 하이라이트가 해제되었습니다.")]
+
+    elif name == "update_node":
+        node_id = str(arguments["node_id"])
+        encoded_id = urllib.parse.quote(node_id, safe="")
+        needs_props_merge = any(
+            k in arguments and arguments[k] is not None
+            for k in ("domain", "checklist", "append_checklist", "update_checklist_item")
+        )
+        body: dict = {}
+        if arguments.get("name") is not None:
+            body["name"] = str(arguments["name"])
+        if arguments.get("label") is not None:
+            body["label"] = str(arguments["label"])
+        if arguments.get("aliases") is not None:
+            body["aliases"] = list(arguments["aliases"])
+        if arguments.get("description") is not None:
+            body["description"] = str(arguments["description"])
+
+        if needs_props_merge:
+            current_node = _api("GET", f"/api/nodes/{encoded_id}")
+            if _is_error(current_node):
+                return [TextContent(type="text", text=current_node)]
+            if not isinstance(current_node, dict):
+                return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {current_node}")]
+
+            merged_props = dict(current_node.get("properties") or {})
+            if "domain" in arguments and arguments["domain"] is not None:
+                dom_val = str(arguments["domain"]).strip()
+                if dom_val:
+                    merged_props["domain"] = dom_val
+                else:
+                    merged_props.pop("domain", None)
+
+            existing_checklist = merged_props.get("checklist")
+            current_list = list(existing_checklist) if isinstance(existing_checklist, list) else []
+
+            if isinstance(arguments.get("checklist"), list):
+                current_list = _normalize_checklist(arguments["checklist"])
+
+            if isinstance(arguments.get("append_checklist"), list):
+                current_list = _normalize_checklist(current_list + list(arguments["append_checklist"]))
+
+            if isinstance(arguments.get("update_checklist_item"), dict):
+                upd = arguments["update_checklist_item"]
+                target_key = str(upd.get("target") or "").strip()
+                matched = False
+                for item in current_list:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("id") == target_key or item.get("text") == target_key:
+                        if upd.get("status") in ("Untested", "Passed", "Failed", "Blocked"):
+                            item["status"] = upd["status"]
+                        if upd.get("text") is not None and str(upd["text"]).strip():
+                            item["text"] = str(upd["text"]).strip()
+                        matched = True
+                        break
+                if not matched:
+                    return [TextContent(type="text", text=f"Error: 체크리스트에서 '{target_key}' 항목을 찾을 수 없습니다.")]
+
+            if any(k in arguments and arguments[k] is not None for k in ("checklist", "append_checklist", "update_checklist_item")):
+                merged_props["checklist"] = current_list
+
+            body["properties"] = merged_props
+
+        if not body:
+            return [TextContent(type="text", text="Error: 수정할 필드가 지정되지 않았습니다.")]
+
+        result = _api("PUT", f"/api/nodes/{encoded_id}", body)
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        return [TextContent(type="text", text=f"노드 수정 완료: {node_id}")]
+
+    elif name == "update_edge":
+        edge_id = str(arguments["edge_id"])
+        encoded_id = urllib.parse.quote(edge_id, safe="")
+        body = {}
+        if arguments.get("type") is not None:
+            body["type"] = str(arguments["type"])
+        if "action" in arguments and arguments["action"] is not None:
+            body["action"] = str(arguments["action"])
+        if arguments.get("test_status") is not None:
+            body["test_status"] = str(arguments["test_status"])
+        if not body:
+            return [TextContent(type="text", text="Error: 수정할 엣지 필드가 지정되지 않았습니다.")]
+
+        result = _api("PUT", f"/api/edges/{encoded_id}", body)
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        new_id = result.get("new_id", edge_id) if isinstance(result, dict) else edge_id
+        id_note = f" (새 ID: {new_id})" if new_id != edge_id else ""
+        return [TextContent(type="text", text=f"엣지 수정 완료: {edge_id}{id_note}")]
+
+    elif name == "clone_node":
+        node_id = str(arguments["node_id"])
+        encoded_id = urllib.parse.quote(node_id, safe="")
+        payload = {"tag": str(arguments["tag"])} if arguments.get("tag") is not None else {}
+        result = _api("POST", f"/api/nodes/{encoded_id}/clone", payload)
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+        cloned_cnt = len(result.get("cloned_node_ids") or [])
+        edge_cnt = len(result.get("cloned_edge_ids") or [])
+        return [TextContent(
+            type="text",
+            text=f"노드 복제 완료: '{result.get('name')}' (루트 ID: {result.get('cloned_root_id')}, 노드 {cloned_cnt}개, 엣지 {edge_cnt}개)"
+        )]
+
+    elif name == "list_presets":
+        data = _api("GET", "/api/presets")
+        if _is_error(data):
+            return [TextContent(type="text", text=data)]
+        if not isinstance(data, list):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
+        lines = [f"📂 사용 가능한 프리셋 ({len(data)}개)\n"]
+        for p in data:
+            if not isinstance(p, dict):
+                continue
+            lock_tag = " [기본 보호]" if p.get("is_protected") else ""
+            lines.append(f"• {p.get('name')} (id: {p.get('id')}){lock_tag} — 노드 {p.get('node_count', 0)}개 / 엣지 {p.get('edge_count', 0)}개")
+            if p.get("description"):
+                lines.append(f"    {p.get('description')}")
+        return [TextContent(type="text", text="\n".join(lines))]
+
+    elif name == "load_preset":
+        preset_id = str(arguments["preset_id"])
+        clean = bool(arguments.get("clean", False))
+        encoded_id = urllib.parse.quote(preset_id, safe="")
+        clean_str = "true" if clean else "false"
+        result = _api("POST", f"/api/presets/{encoded_id}/load?clean={clean_str}")
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+        backup_note = f" (자동 백업: {result.get('backup_preset_id')})" if result.get("backup_preset_id") else ""
+        return [TextContent(
+            type="text",
+            text=f"프리셋 로드 완료: '{preset_id}' (노드 {result.get('nodes_created', 0)}개, 엣지 {result.get('edges_created', 0)}개){backup_note}"
+        )]
+
+    elif name == "save_preset":
+        body = {
+            "id": str(arguments["preset_id"]),
+            "name": str(arguments["name"]),
+            "description": str(arguments.get("description") or ""),
+        }
+        result = _api("POST", "/api/presets", body)
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+        return [TextContent(
+            type="text",
+            text=f"프리셋 저장 완료: '{result.get('name')}' (id: {result.get('preset_id')}, 노드 {result.get('node_count', 0)}개, 엣지 {result.get('edge_count', 0)}개)"
+        )]
     
     return [TextContent(type="text", text=f"Unknown tool: {name}")]
 

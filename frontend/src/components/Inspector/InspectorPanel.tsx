@@ -58,6 +58,7 @@ interface InspectorPanelProps {
   setModifiedNoteDraft: (note: string) => void;
   handleSaveStatus: (status: StatusName, overrideOptions?: { reason?: string }) => Promise<void>;
   handleUpdateEdgeStatusById?: (edgeId: string, status: StatusName) => Promise<void>;
+  handleReverseEdge?: () => Promise<void>;
   handleMarkModified: (nodeId?: string) => Promise<void>;
   handleAcknowledge: (nodeId?: string) => Promise<void>;
   handleCloneNode: (nodeId?: string, tag?: string) => Promise<void>;
@@ -117,6 +118,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   setModifiedNoteDraft,
   handleSaveStatus,
   handleUpdateEdgeStatusById,
+  handleReverseEdge,
   handleMarkModified,
   handleAcknowledge,
   handleCloneNode,
@@ -316,6 +318,13 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
                 <EditEdgeForm
                   editFormData={editFormData}
                   setEditFormData={setEditFormData}
+                  nodes={nodes}
+                  edges={edges}
+                  selectedEdge={selectedEdge}
+                  setSelectedEdge={setSelectedEdge}
+                  onFocusNode={onFocusNode}
+                  handleReverseEdge={handleReverseEdge}
+                  handleUpdateEdgeStatusById={handleUpdateEdgeStatusById}
                   handleSaveStatus={handleSaveStatus}
                   handleDelete={handleDelete}
                   handleSave={handleSave}

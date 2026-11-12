@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction, MutableRefObject } from 'react';
 import type { CoverageNode, CoverageEdge } from '../types/graph';
 import type { EditFormData, GraphSnapshot } from '../types/ui';
 import { applyStatusChanges } from '../statusPropagation';
-import { api } from '../api/client';
+import { api, markLocalMutation } from '../api/client';
 
 interface UseGraphSyncProps {
   nodesRef: MutableRefObject<CoverageNode[]>;
@@ -58,6 +58,7 @@ export function useGraphSync({
    * 요청 시작 시 진행 중인 재동기화를 무효화하고, 끝날 때까지 pending으로 표시합니다.
    */
   const persist = useCallback(async (url: string, init: RequestInit) => {
+    markLocalMutation();
     pendingMutations.current += 1;
     statusSyncSeq.current += 1;
     try {

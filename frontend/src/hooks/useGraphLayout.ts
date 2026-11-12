@@ -209,6 +209,8 @@ export function useGraphLayout({
                 id: globalNode.id,
                 edgeId: e.id,
                 edgeType: e.type,
+                edgeSource: e.source,
+                edgeTarget: e.target,
                 test_status: (e.test_status as CoverageNodeData['test_status']) || 'Untested',
                 properties: { ...(globalNode.data?.properties || {}), ...(e.properties || {}) },
               });
@@ -243,6 +245,7 @@ export function useGraphLayout({
         });
 
         // 부모 노드의 childSummary를 초기 로드 시점에 미리 계산하여 마운트 직후 불필요한 setNodes 재호출(React Flow handleBounds 초기화 경합)을 방지합니다.
+        const collapsedParentIds = new Set<string>();
         initialNodes.forEach(n => {
           if (n.data?.hasChildren) {
             const children = initialNodes.filter(c => c.parentId === n.id);
@@ -251,8 +254,20 @@ export function useGraphLayout({
             const failed = children.filter(c => c.data?.test_status === 'Failed').length;
             const blocked = children.filter(c => c.data?.test_status === 'Blocked').length;
             n.data.childSummary = { total, passed, failed, blocked };
+            const rawCollapsed = n.data.properties?.is_collapsed;
+            if (rawCollapsed === true || rawCollapsed === 'true') {
+              n.data.isCollapsed = true;
+              collapsedParentIds.add(n.id);
+            }
           }
         });
+        if (collapsedParentIds.size > 0) {
+          initialNodes.forEach(n => {
+            if (n.parentId && collapsedParentIds.has(n.parentId)) {
+              n.hidden = true;
+            }
+          });
+        }
 
         const rawEdges: CoverageEdge[] = [];
         Object.values(edgeBundles).forEach((bundle) => {
@@ -286,12 +301,34 @@ export function useGraphLayout({
         );
 
         if (controller.signal.aborted) return;
+        // 루트 노드의 영속화된 수동 배치 좌표(layout_x, layout_y) 및 부모 접힘 스타일(isCollapsed) 복원
+        const hydratedLayoutNodes: CoverageNode[] = layoutedNodes.map(ln => {
+          let nextNode = ln;
+          if (!ln.parentId && ln.data?.hasChildren && ln.data?.isCollapsed) {
+            nextNode = {
+              ...nextNode,
+              style: { ...(nextNode.style || {}), width: 280, height: 'auto', minHeight: 110 },
+              data: { ...nextNode.data, expandedStyle: nextNode.style },
+            };
+          }
+          if (!ln.parentId) {
+            const rawX = ln.data?.properties?.layout_x;
+            const rawY = ln.data?.properties?.layout_y;
+            const numX = typeof rawX === 'number' ? rawX : (typeof rawX === 'string' && rawX.trim() !== '' ? Number(rawX) : NaN);
+            const numY = typeof rawY === 'number' ? rawY : (typeof rawY === 'string' && rawY.trim() !== '' ? Number(rawY) : NaN);
+            if (Number.isFinite(numX) && Number.isFinite(numY)) {
+              nextNode = { ...nextNode, position: { x: numX, y: numY } };
+            }
+          }
+          return nextNode;
+        });
+
         // 백그라운드 triggerRefresh() 시에는 기존 루트 노드들의 위치를 그대로 유지하여 캔버스 점프를 방지합니다.
         const prevNodesMap = new Map(nodesRef.current.map(n => [n.id, n]));
-        let finalNodes: CoverageNode[] = layoutedNodes;
+        let finalNodes: CoverageNode[] = hydratedLayoutNodes;
         if (!shouldFitView && prevNodesMap.size > 0) {
           const preservedPositions: Array<{ x: number; y: number }> = [];
-          finalNodes = layoutedNodes.map(ln => {
+          finalNodes = hydratedLayoutNodes.map(ln => {
             const prevNode = prevNodesMap.get(ln.id);
             const isSelected = !isCreatingNodeRef?.current && selectedNodeRef?.current?.id === ln.id;
             if (prevNode && !prevNode.hidden && !prevNode.parentId && !ln.parentId && prevNode.position) {
@@ -541,9 +578,48 @@ export function useGraphLayout({
       );
 
       // Update positions
+      if (focusedNodes.length >= 2) {
+        const savedBatch = rootNodesAfter.map(rn => ({
+          id: rn.id,
+          x: rn.position.x + offsetX,
+          y: rn.position.y + offsetY,
+        }));
+        if (savedBatch.length > 0) {
+          void api.nodes.savePositions({ positions: savedBatch }).catch(() => {});
+        }
+      } else {
+        void api.nodes.savePositions({ positions: [], reset: true }).catch(() => {});
+      }
+
       setNodes(nds => nds.map(n => {
         if (layoutedMap.has(n.id)) {
           const updated = layoutedMap.get(n.id)!;
+          if (!n.parentId && focusedNodes.length < 2) {
+            const cleanedProps = { ...(n.data?.properties || {}) };
+            delete cleanedProps.layout_x;
+            delete cleanedProps.layout_y;
+            return {
+              ...n,
+              position: updated.position,
+              style: updated.style ?? n.style,
+              data: { ...n.data, properties: cleanedProps },
+            };
+          }
+          if (!n.parentId && focusedNodes.length >= 2) {
+            return {
+              ...n,
+              position: updated.position,
+              style: updated.style ?? n.style,
+              data: {
+                ...n.data,
+                properties: {
+                  ...(n.data?.properties || {}),
+                  layout_x: updated.position.x,
+                  layout_y: updated.position.y,
+                },
+              },
+            };
+          }
           return { ...n, position: updated.position, style: updated.style ?? n.style };
 
         }
@@ -551,6 +627,7 @@ export function useGraphLayout({
       }));
     } else {
       // Full layout if less than 2 focused
+      void api.nodes.savePositions({ positions: [], reset: true }).catch(() => {});
       if (triggerRefresh) triggerRefresh();
     }
   }, [nodes, edges, setNodes, triggerRefresh]);

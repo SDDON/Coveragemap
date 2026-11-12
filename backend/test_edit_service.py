@@ -36,7 +36,7 @@ def test_create_node():
 
 def test_update_node():
     # 스펙 변경(TESTCASE_MODELING 5.2-1): test_status가 바뀌면 하류 Depends_On/Tests 노드로 연쇄 전파 조회가 이어집니다.
-    # (하류 조회는 빈 결과를 돌려주는 Mock 세션 사용 → 호출 수 = SET 1 + 하류 조회 1)
+    # (하류 조회는 빈 결과를 돌려주는 Mock 세션 사용 → 호출 수 = 중복 이름 검사 1 + SET 1 + 하류 조회 1)
     mock_session = make_recalc_aware_session(None)
     
     node_data = NodeUpdate(
@@ -46,26 +46,29 @@ def test_update_node():
     
     update_node(mock_session, "mock_node_id", node_data)
     
-    assert mock_session.run.call_count == 2
-    called_query = mock_session.run.call_args_list[0][0][0]
+    assert mock_session.run.call_count == 3
+    dup_query = mock_session.run.call_args_list[0][0][0]
+    assert "AND elementId(n) <> $id RETURN elementId(n)" in dup_query
+
+    called_query = mock_session.run.call_args_list[1][0][0]
     assert "MATCH (n) WHERE elementId(n) = $id" in called_query
     assert "SET n.name = $name, n.test_status = $test_status" in called_query
     
-    called_kwargs = mock_session.run.call_args_list[0][1]
+    called_kwargs = mock_session.run.call_args_list[1][1]
     assert called_kwargs["id"] == "mock_node_id"
     assert called_kwargs["name"] == "New Backend"
     assert called_kwargs["test_status"] == "Failed"
 
     # 하류 전파 조회는 상태 의존 엣지(DEPENDS_ON/TESTS)만 대상으로 합니다. (Return/흐름 엣지 제외)
-    downstream_query = mock_session.run.call_args_list[1][0][0]
+    downstream_query = mock_session.run.call_args_list[2][0][0]
     assert "toUpper(type(r)) IN $dep_types" in downstream_query
-    assert mock_session.run.call_args_list[1][1]["dep_types"] == ["DEPENDS_ON", "TESTS"]
+    assert mock_session.run.call_args_list[2][1]["dep_types"] == ["DEPENDS_ON", "TESTS"]
 
 def test_update_node_without_status_does_not_propagate():
-    # 이름만 바꾸는 편집은 상태에 영향이 없으므로 하류 전파 조회를 하지 않습니다.
+    # 이름만 바꾸는 편집은 상태에 영향이 없으므로 하류 전파 조회를 하지 않습니다 (중복 이름 검사 1 + SET 1).
     mock_session = make_recalc_aware_session(None)
     update_node(mock_session, "mock_node_id", NodeUpdate(name="Only Rename"))
-    assert mock_session.run.call_count == 1
+    assert mock_session.run.call_count == 2
 
 def test_delete_node():
     mock_session = Mock()
@@ -982,8 +985,8 @@ def test_update_node_properties_cannot_overwrite_reserved_fields():
 
     update_node(mock_session, "mock_node_id", node_data)
 
-    query = mock_session.run.call_args_list[0][0][0]
-    kwargs = mock_session.run.call_args_list[0][1]
+    query = mock_session.run.call_args_list[1][0][0]
+    kwargs = mock_session.run.call_args_list[1][1]
 
     prop_idx = query.find("n += $properties")
     name_idx = query.find("n.name = $name")
@@ -1100,6 +1103,148 @@ def test_runtime_security_headers_and_guards():
         with pytest.raises(HTTPException) as preset_exc:
             ps.load_preset_to_neo4j(Mock(), "dummy_id", clean=False)
         assert preset_exc.value.status_code == 400
+
+
+def test_update_node_rejects_duplicate_name():
+    """update_node에서 다른 노드가 이미 사용 중인 이름으로 변경하려 하면 ValueError를 발생시켜야 합니다."""
+    mock_session = Mock()
+    mock_dup = Mock()
+    mock_dup.single.return_value = {"id": "other_node_id"}
+    mock_session.run.return_value = mock_dup
+
+    with pytest.raises(ValueError, match="중복된 이름입니다"):
+        update_node(mock_session, "my_node_id", NodeUpdate(name="타이틀 화면"))
+
+
+def test_contains_hierarchy_invariants_reject_multi_parent_depth_and_global():
+    """Contains/Has 엣지 생성·변경 시 다중 부모(Single Parent), 2단 중첩(Max Depth=1), 글로벌 포함을 차단해야 합니다."""
+    # 1) 다중 부모 거부
+    mock_mp = Mock()
+    res_mp = Mock()
+    res_mp.single.return_value = {
+        "contains_global_violation": False,
+        "multi_parent_violation": True,
+        "max_depth_violation": False,
+    }
+    mock_mp.run.return_value = res_mp
+    with pytest.raises(ValueError, match="Single Parent"):
+        create_edge(mock_mp, EdgeCreate(source="parent2", target="child1", type="Contains"))
+
+    # 2) 최대 깊이(Max Depth = 1) 거부
+    mock_depth = Mock()
+    res_depth = Mock()
+    res_depth.single.return_value = {
+        "contains_global_violation": False,
+        "multi_parent_violation": False,
+        "max_depth_violation": True,
+    }
+    mock_depth.run.return_value = res_depth
+    with pytest.raises(ValueError, match="Max Depth = 1"):
+        create_edge(mock_depth, EdgeCreate(source="child1", target="grandchild1", type="Has"))
+
+    # 3) 전역(Global) 노드 포함 거부 (update_edge로 타입을 Contains로 바꿀 때도 동일 검증)
+    mock_upd = Mock()
+    res_type = Mock()
+    res_type.single.return_value = {"source_id": "screen1", "target_id": "global1", "rel_type": "Transition"}
+    res_glob = Mock()
+    res_glob.single.return_value = {
+        "contains_global_violation": True,
+        "multi_parent_violation": False,
+        "max_depth_violation": False,
+    }
+    mock_upd.run.side_effect = [res_type, res_glob]
+    with pytest.raises(ValueError, match="전역\\(Global\\)"):
+        update_edge(mock_upd, "edge_1", EdgeUpdate(type="Contains"))
+
+
+def test_get_next_test_targets_excludes_global_badge_sources():
+    """get_next_test_targets 쿼리가 글로벌 배지 노드 및 배지 부착 엣지를 선행 조건에서 제외하는지 검증합니다."""
+    from graph_service import get_next_test_targets
+
+    mock_session = Mock()
+    mock_session.run.return_value = [
+        {
+            "id": "screen_1",
+            "label": "Screen",
+            "name": "로비 화면",
+            "clean_edges": [],
+        }
+    ]
+    targets = get_next_test_targets(mock_session)
+    executed_cypher = mock_session.run.call_args[0][0]
+    assert "src.is_global" in executed_cypher
+    assert "r.is_badge_attachment" in executed_cypher
+    assert len(targets) == 1
+    assert targets[0].incoming_requirements_met is True
+
+
+def test_save_node_positions_batch_and_reset():
+    """save_node_positions가 루트 좌표/접힘 상태 일괄 저장 및 reset 초기화를 수행하는지 검증합니다."""
+    from graph_service import save_node_positions
+
+    mock_session = Mock()
+    res_reset = Mock()
+    res_reset.single.return_value = {"cnt": 3}
+    res_save = Mock()
+    res_save.single.return_value = {"updated_count": 2}
+    mock_session.run.side_effect = [res_reset, res_save]
+
+    out = save_node_positions(
+        mock_session,
+        positions=[
+            {"id": "n1", "x": 120.5, "y": 340.0, "is_collapsed": True},
+            {"id": "n2", "is_collapsed": False},
+        ],
+        reset=True,
+    )
+    assert out == {"status": "success", "updated_count": 2, "reset_count": 3}
+    reset_cypher = mock_session.run.call_args_list[0][0][0]
+    save_cypher = mock_session.run.call_args_list[1][0][0]
+    save_items = mock_session.run.call_args_list[1][1]["items"]
+    assert "REMOVE n.layout_x, n.layout_y" in reset_cypher
+    assert "SET n.layout_x" in save_cypher
+    assert save_items[0]["has_x"] is True and save_items[0]["is_collapsed"] is True
+    assert save_items[1]["has_x"] is False and save_items[1]["has_collapsed"] is True
+
+
+def test_run_propagation_memoizes_dependent_targets_no_n_plus_one():
+    """큐에 여러 노드가 있을 때 _run_propagation이 동일 노드의 _dependent_targets를 중복 조회하지 않는지 검증합니다."""
+    from graph_service import _run_propagation
+
+    dep_query_counts = {}
+
+    def side_effect(query, **kwargs):
+        res = MagicMock()
+        if "IN $dep_types" in query:
+            nid = kwargs["id"]
+            dep_query_counts[nid] = dep_query_counts.get(nid, 0) + 1
+            adj = {
+                "n1": ["n2", "n3", "n4"],
+                "n2": ["n4"],
+                "n3": ["n4"],
+                "n4": [],
+            }
+            res.__iter__.return_value = iter([{"next_id": x} for x in adj.get(nid, [])])
+            return res
+        if "OPTIONAL MATCH (src)-[in_r]->(target)" in query:
+            res.single.return_value = {
+                "current_status": "Untested",
+                "is_override": False,
+                "is_global": False,
+                "checklist": None,
+                "inputs": [{"edge_type": "DEPENDS_ON", "edge_status": "Untested", "src_status": "Failed"}],
+            }
+            return res
+        res.single.return_value = None
+        return res
+
+    mock_session = Mock()
+    mock_session.run.side_effect = side_effect
+
+    _run_propagation(mock_session, ["n1", "n2", "n3", "n4"])
+    # 각 노드당 _dependent_targets DB 쿼리가 최대 1회만 호출되어야 함
+    assert all(cnt == 1 for cnt in dep_query_counts.values())
+
 
 
 

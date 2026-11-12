@@ -213,6 +213,7 @@ def test_load_preset_merge_mode_uses_idempotent_merge():
     assert result["clean_mode"] is False
     assert not any("DETACH DELETE" in q for q in executed_queries)
     assert all("CREATE (n:" not in q for q in executed_queries)
+    assert any("REMOVE n:" in q for q in executed_queries)
     mock_tx.commit.assert_called_once()
 
 
@@ -253,5 +254,44 @@ def test_save_current_graph_as_preset_preserves_semantic_ids(monkeypatch, tmp_pa
     assert [n["id"] for n in exported["nodes"]] == ["Screen_Title_Express", "Popup_Common_Login"]
     assert exported["edges"][0]["source"] == "Screen_Title_Express"
     assert exported["edges"][0]["target"] == "Popup_Common_Login"
+
+
+def test_delete_and_import_preset_respect_protected_presets(monkeypatch, tmp_path):
+    """기본 샘플 프리셋은 삭제/덮어쓰기가 403으로 차단되고, 사용자 프리셋 가져오기/삭제는 정상 동작해야 합니다."""
+    import preset_service
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(preset_service, "PRESETS_DIR", str(tmp_path))
+
+    # 1) 기본 보호 프리셋 삭제/가져오기 차단
+    with pytest.raises(HTTPException) as del_exc:
+        preset_service.delete_preset("honkai_starrail_full_qa")
+    assert del_exc.value.status_code == 403
+
+    with pytest.raises(HTTPException) as imp_exc:
+        preset_service.import_preset_json({
+            "id": "minimal_e2e",
+            "name": "Overwrite Attempt",
+            "nodes": [],
+            "edges": [],
+        })
+    assert imp_exc.value.status_code == 403
+
+    # 2) 정상 사용자 프리셋 가져오기 -> 조회 -> 삭제
+    imported = preset_service.import_preset_json({
+        "id": "custom_qa_share",
+        "name": "팀 공유 시나리오",
+        "description": "JSON 파일 가져오기 테스트",
+        "nodes": [{"id": "N_1", "label": "Screen", "name": "로비"}],
+        "edges": [],
+    })
+    assert imported["preset_id"] == "custom_qa_share"
+    listed = preset_service.list_presets()
+    assert any(p["id"] == "custom_qa_share" and p["is_protected"] is False for p in listed)
+
+    deleted = preset_service.delete_preset("custom_qa_share")
+    assert deleted["deleted_preset_id"] == "custom_qa_share"
+    assert not any(p["id"] == "custom_qa_share" for p in preset_service.list_presets())
+
 
 

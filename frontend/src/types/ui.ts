@@ -1,4 +1,4 @@
-import type { CoverageNode, CoverageEdge, StatusName, ChecklistItem } from './graph';
+import type { CoverageNode, CoverageEdge, StatusName, ChecklistItem, BadgeData } from './graph';
 
 export type RightPanelTab = 'view' | 'edit' | 'globals';
 export type HealthStatus = 'checking' | 'ok' | 'error';
@@ -99,6 +99,7 @@ export type UndoActionType =
   | 'CREATE_EDGE'
   | 'UPDATE_EDGE'
   | 'DELETE_EDGE'
+  | 'REVERSE_EDGE'
   | 'CLONE_SUBGRAPH';
 
 export interface UndoAction {
@@ -112,6 +113,11 @@ export interface UndoAction {
   nodeIds?: string[];
   createdNodeIds?: string[];
   createdEdgeIds?: string[];
+  cloneTag?: string;
+  badgeRestore?: {
+    hostNodeId: string;
+    badge: BadgeData;
+  };
 }
 
 export type PendingConnectSource = PendingConnectSourceState;

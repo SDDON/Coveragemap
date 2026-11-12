@@ -144,6 +144,8 @@ export function useGraphOperations({
               id: sourceNode.id,
               edgeId: newEdgeId,
               edgeType: defaultType,
+              edgeSource: sourceId,
+              edgeTarget: targetId,
               test_status: sourceNode.data.test_status,
               properties: sourceNode.data.properties || {},
             }];
@@ -155,6 +157,8 @@ export function useGraphOperations({
               id: targetNode.id,
               edgeId: newEdgeId,
               edgeType: defaultType,
+              edgeSource: sourceId,
+              edgeTarget: targetId,
               test_status: targetNode.data.test_status,
               properties: targetNode.data.properties || {},
             }];
@@ -550,7 +554,14 @@ export function useGraphOperations({
     if (!targetId) return;
     try {
       const res = await api.nodes.cloneSubgraph(targetId, tag);
-      pushUndo({ type: 'CLONE_SUBGRAPH', id: targetId, createdNodeIds: res.cloned_node_ids, createdEdgeIds: res.cloned_edge_ids, nodeIds: res.cloned_node_ids });
+      pushUndo({
+        type: 'CLONE_SUBGRAPH',
+        id: targetId,
+        cloneTag: tag || '',
+        createdNodeIds: res.cloned_node_ids,
+        createdEdgeIds: res.cloned_edge_ids,
+        nodeIds: res.cloned_node_ids,
+      });
       if (res.cloned_root_id) {
         const targetNode = nodesRef.current.find(n => n.id === targetId) || (selectedNodeRef.current?.id === targetId ? selectedNodeRef.current : undefined);
         const parentNode = targetNode?.parentId ? nodesRef.current.find(p => p.id === targetNode.parentId) : undefined;
@@ -1160,6 +1171,137 @@ export function useGraphOperations({
     }
   }, [edgesRef, nodesRef, setEdges, setNodes, applyLocalStatusChanges, pushUndo, syncStatusesFromServer, setErrorToast]);
 
+  const handleReverseEdge = useCallback(async () => {
+    if (isSavingRef.current) return;
+    const rawTargetEdge =
+      selectedEdgeRef.current ||
+      (editFormData.id ? edgesRef.current.find(e => e.id === editFormData.id) : undefined);
+    if (!rawTargetEdge) return;
+
+    const uIds = rawTargetEdge.data?.underlyingEdgeIds;
+    if (Array.isArray(uIds) && uIds.length > 1) return;
+
+    const realEdge =
+      (Array.isArray(uIds) && uIds.length === 1
+        ? edgesRef.current.find(e => e.id === uIds[0])
+        : edgesRef.current.find(e => e.id === rawTargetEdge.id)) || rawTargetEdge;
+    if (!realEdge.source || !realEdge.target || realEdge.source === realEdge.target) return;
+
+    const edgeType = String(editFormData.edgeType || realEdge.data?.type || realEdge.label || 'Transition');
+    const edgeAction = editFormData.action !== undefined ? String(editFormData.action) : (realEdge.data?.action || '');
+    const edgeStatus: StatusName = (realEdge.data?.test_status as StatusName) || 'Untested';
+    const isContains = edgeType.toLowerCase() === 'contains' || edgeType.toLowerCase() === 'has';
+    const origEdgePayload = {
+      source: realEdge.source,
+      target: realEdge.target,
+      type: String(realEdge.data?.type || realEdge.label || 'Transition'),
+      action: realEdge.data?.action || '',
+      test_status: realEdge.data?.test_status || 'Untested',
+      properties: (realEdge.data?.properties || {}) as Record<string, unknown>,
+    };
+    const newSource = realEdge.target;
+    const newTarget = realEdge.source;
+
+    isSavingRef.current = true;
+    let deletedOldFirst = false;
+    try {
+      if (isContains) {
+        await api.edges.deleteEdge(realEdge.id);
+        deletedOldFirst = true;
+      }
+      const newEdgeId = await api.edges.createEdge({
+        source: newSource,
+        target: newTarget,
+        type: edgeType,
+        action: edgeAction || undefined,
+        test_status: edgeStatus,
+        properties: (realEdge.data?.properties || {}) as Record<string, unknown>,
+      });
+      if (!deletedOldFirst) {
+        await api.edges.deleteEdge(realEdge.id);
+      }
+
+      pushUndo({
+        type: 'REVERSE_EDGE',
+        id: newEdgeId,
+        edgeData: origEdgePayload,
+      });
+
+      const reversedEdge: CoverageEdge = {
+        ...realEdge,
+        id: newEdgeId,
+        source: newSource,
+        target: newTarget,
+        label: edgeType,
+        selected: true,
+        className: `${isContains ? 'edge-contains ' : ''}status-${edgeStatus.toLowerCase()}`,
+        data: {
+          ...realEdge.data,
+          type: edgeType,
+          action: edgeAction,
+          test_status: edgeStatus,
+          underlyingEdgeIds: undefined,
+        },
+      };
+
+      const nextEds = calculateEdgeBundling([
+        ...edgesRef.current.filter(e => e.id !== realEdge.id),
+        reversedEdge,
+      ]);
+      edgesRef.current = nextEds;
+      setEdges(nextEds);
+      const boundEdge = nextEds.find(e => e.id === newEdgeId) || reversedEdge;
+      selectedEdgeRef.current = boundEdge;
+      setSelectedEdge(boundEdge);
+      if (setEditFormData) {
+        setEditFormData(prev => (prev.type === 'edge' ? {
+          ...prev,
+          id: newEdgeId,
+          source: newSource,
+          target: newTarget,
+          label: edgeType,
+          edgeType,
+          action: edgeAction,
+          test_status: edgeStatus,
+        } : prev));
+      }
+
+      if (isContains) {
+        triggerRefresh();
+      } else {
+        applyLocalStatusChanges(
+          recalcTargetAndPropagate(nodesRef.current, nextEds, [realEdge.target, newTarget])
+        );
+        syncStatusesFromServer();
+      }
+    } catch (err: unknown) {
+      if (deletedOldFirst) {
+        try {
+          const restoredId = await api.edges.createEdge(origEdgePayload);
+          setEdges(eds => eds.map(e => (e.id === realEdge.id ? { ...e, id: restoredId } : e)));
+        } catch {
+          triggerRefresh();
+        }
+      }
+      setErrorToast(extractErrorMessage(err));
+    } finally {
+      isSavingRef.current = false;
+    }
+  }, [
+    selectedEdgeRef,
+    editFormData,
+    edgesRef,
+    nodesRef,
+    pushUndo,
+    setEdges,
+    setSelectedEdge,
+    setEditFormData,
+    triggerRefresh,
+    applyLocalStatusChanges,
+    syncStatusesFromServer,
+    setErrorToast,
+  ]);
+
   return {
     createEdgeBetweenNodes,
     handleQuickCreateAndConnect,
@@ -1169,6 +1311,7 @@ export function useGraphOperations({
     handleDelete,
     handleSaveStatus,
     handleUpdateEdgeStatusById,
+    handleReverseEdge,
     saveChecklist,
     handleCloneNode,
     handleSave,

@@ -25,6 +25,8 @@ export interface BadgeData {
   test_status: StatusName;
   edgeId?: string;
   edgeType?: string;
+  edgeSource?: string;
+  edgeTarget?: string;
   properties?: Record<string, unknown>;
   description?: string;
 }
@@ -42,6 +44,9 @@ export interface NodeProperties {
   checklist?: ChecklistItem[];
   description?: string;
   domain?: string;
+  layout_x?: number | string;
+  layout_y?: number | string;
+  is_collapsed?: boolean | string;
   [key: string]: unknown;
 }
 

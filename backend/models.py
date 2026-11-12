@@ -72,6 +72,24 @@ class PresetCreate(BaseModel):
     name: str
     description: Optional[str] = ""
 
+class PresetImportRequest(BaseModel):
+    id: str
+    name: str
+    description: Optional[str] = ""
+    nodes: List[Dict[str, Any]] = Field(default_factory=list)
+    edges: List[Dict[str, Any]] = Field(default_factory=list)
+
+class NodePositionItem(BaseModel):
+    id: str
+    x: Optional[float] = None
+    y: Optional[float] = None
+    is_collapsed: Optional[bool] = None
+
+class NodePositionsBatchRequest(BaseModel):
+    positions: List[NodePositionItem] = Field(default_factory=list)
+    reset: bool = False
+    node_ids: Optional[List[str]] = None
+
 # Change Impact Ripple Highlight: 노드 수정 표시 요청 (TESTCASE 스펙 7.4)
 class ModifiedMark(BaseModel):
     note: Optional[str] = ""

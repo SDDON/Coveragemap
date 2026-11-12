@@ -7,7 +7,8 @@ from typing import Optional, List
 from database import get_db, close_driver
 from models import (
     GraphResponse, NodeCreate, NodeUpdate, EdgeCreate, EdgeUpdate,
-    PresetCreate, ModifiedMark, NodeCloneRequest, NodeCloneResponse
+    PresetCreate, PresetImportRequest, ModifiedMark, NodeCloneRequest, NodeCloneResponse,
+    NodePositionsBatchRequest
 )
 from graph_service import (
     fetch_graph_from_neo4j, process_graph, convert_to_response,
@@ -15,10 +16,11 @@ from graph_service import (
     create_edge, update_edge, delete_edge,
     get_impact_nodes, deserialize_props_from_neo4j,
     mark_node_modified, acknowledge_node_modification, get_node_statuses,
-    clone_node_with_children, sanitize_node_properties
+    clone_node_with_children, sanitize_node_properties, save_node_positions
 )
 from preset_service import (
-    list_presets, get_preset, load_preset_to_neo4j, save_current_graph_as_preset, create_auto_backup
+    list_presets, get_preset, load_preset_to_neo4j, save_current_graph_as_preset,
+    create_auto_backup, delete_preset, import_preset_json
 )
 import uvicorn
 
@@ -31,6 +33,16 @@ app = FastAPI(title="CoverageMap API", lifespan=lifespan)
 
 # 동시 reset-seed 요청 경합 방지를 위한 스레드 락
 _reset_seed_lock = threading.Lock()
+_revision_lock = threading.Lock()
+_graph_revision = 0
+
+
+def bump_graph_revision() -> int:
+    """그래프 상태가 변경될 때마다 단조 증가 리비전을 갱신합니다 (MCP 외부 변경 시 브라우저 경량 동기화용)."""
+    global _graph_revision
+    with _revision_lock:
+        _graph_revision += 1
+        return _graph_revision
 
 # CORS 설정: 와일드카드(*) + credentials=True 취약점을 제거하고 로컬 출처 및 환경 변수 우선 적용
 port_str = os.getenv("PORT", os.getenv("BACKEND_PORT", "8190"))
@@ -71,9 +83,9 @@ async def add_security_headers(request: Request, call_next):
 def api_health(session = Depends(get_db)):
     try:
         session.run("RETURN 1")
-        return {"status": "ok", "db": "ok"}
+        return {"status": "ok", "db": "ok", "graph_revision": _graph_revision}
     except Exception as e:
-        return {"status": "error", "db": "error", "message": str(e)}
+        return {"status": "error", "db": "error", "message": str(e), "graph_revision": _graph_revision}
 
 @app.get("/api/graph", response_model=GraphResponse)
 def get_graph(
@@ -112,6 +124,7 @@ def api_rename_alias(old_alias: str, new_alias: str = Query(...), session = Depe
     try:
         from graph_service import rename_alias
         rename_alias(session, old_alias, new_alias)
+        bump_graph_revision()
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -121,6 +134,7 @@ def api_delete_alias(alias_name: str, session = Depends(get_db)):
     try:
         from graph_service import delete_alias
         delete_alias(session, alias_name)
+        bump_graph_revision()
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -128,7 +142,24 @@ def api_delete_alias(alias_name: str, session = Depends(get_db)):
 @app.post("/api/nodes", response_model=str)
 def api_create_node(node: NodeCreate, session = Depends(get_db)):
     try:
-        return create_node(session, node)
+        node_id = create_node(session, node)
+        bump_graph_revision()
+        return node_id
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/nodes/positions")
+def api_save_node_positions(body: NodePositionsBatchRequest, session = Depends(get_db)):
+    """루트 노드의 수동 드래그 배치 좌표(layout_x, layout_y) 및 컨테이너 접힘 상태(is_collapsed)를 일괄 저장/초기화합니다."""
+    try:
+        res = save_node_positions(
+            session,
+            positions=body.positions,
+            reset=body.reset,
+            node_ids=body.node_ids,
+        )
+        bump_graph_revision()
+        return res
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -190,6 +221,7 @@ def api_get_node(node_id: str, session = Depends(get_db)):
 def api_update_node(node_id: str, node: NodeUpdate, session = Depends(get_db)):
     try:
         update_node(session, node_id, node)
+        bump_graph_revision()
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -198,6 +230,7 @@ def api_update_node(node_id: str, node: NodeUpdate, session = Depends(get_db)):
 def api_delete_node(node_id: str, session = Depends(get_db)):
     try:
         delete_node(session, node_id)
+        bump_graph_revision()
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -209,6 +242,7 @@ def api_mark_node_modified(node_id: str, body: Optional[ModifiedMark] = None, se
     res = mark_node_modified(session, node_id, (body.note if body else "") or "")
     if not res:
         raise HTTPException(status_code=404, detail="Node not found")
+    bump_graph_revision()
     return res
 
 @app.post("/api/nodes/{node_id}/acknowledge")
@@ -217,6 +251,7 @@ def api_acknowledge_node(node_id: str, session = Depends(get_db)):
     res = acknowledge_node_modification(session, node_id)
     if not res:
         raise HTTPException(status_code=404, detail="Node not found")
+    bump_graph_revision()
     return res
 
 @app.post("/api/nodes/{node_id}/clone", response_model=NodeCloneResponse)
@@ -226,6 +261,7 @@ def api_clone_node(node_id: str, body: Optional[NodeCloneRequest] = None, sessio
         res = clone_node_with_children(session, node_id, tag=(body.tag if body else None))
         if not res:
             raise HTTPException(status_code=404, detail="Node not found")
+        bump_graph_revision()
         return res
     except HTTPException:
         raise
@@ -240,7 +276,9 @@ def api_node_statuses(session = Depends(get_db)):
 @app.post("/api/edges", response_model=str)
 def api_create_edge(edge: EdgeCreate, session = Depends(get_db)):
     try:
-        return create_edge(session, edge)
+        edge_id = create_edge(session, edge)
+        bump_graph_revision()
+        return edge_id
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -248,6 +286,7 @@ def api_create_edge(edge: EdgeCreate, session = Depends(get_db)):
 def api_update_edge(edge_id: str, edge: EdgeUpdate, session = Depends(get_db)):
     try:
         new_id = update_edge(session, edge_id, edge)
+        bump_graph_revision()
         return {"status": "success", "new_id": new_id}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -256,6 +295,7 @@ def api_update_edge(edge_id: str, edge: EdgeUpdate, session = Depends(get_db)):
 def api_delete_edge(edge_id: str, session = Depends(get_db)):
     try:
         delete_edge(session, edge_id)
+        bump_graph_revision()
         return {"status": "success"}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -276,10 +316,20 @@ def api_list_presets():
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/presets/import")
+def api_import_preset(preset: PresetImportRequest):
+    """외부 .json 프리셋 데이터를 검증 후 프리셋 목록에 등록합니다."""
+    return import_preset_json(preset.model_dump())
+
 @app.get("/api/presets/{preset_id}")
 def api_get_preset(preset_id: str):
     """Get full details of a specific preset."""
     return get_preset(preset_id)
+
+@app.delete("/api/presets/{preset_id}")
+def api_delete_preset(preset_id: str):
+    """사용자 생성 프리셋 또는 자동 백업을 삭제합니다 (기본 제공 샘플 프리셋은 보호)."""
+    return delete_preset(preset_id)
 
 @app.post("/api/presets/{preset_id}/load")
 def api_load_preset(preset_id: str, clean: bool = Query(False, description="Clear existing database before loading (auto-backup is created first)"), session = Depends(get_db)):
@@ -290,6 +340,7 @@ def api_load_preset(preset_id: str, clean: bool = Query(False, description="Clea
             # DB 전체 교체 전 자동 백업 (복원: 프리셋 목록의 '_autobackup_' 항목)
             backup = create_auto_backup(session, f"프리셋 '{preset_id}' Clean Load")
         result = load_preset_to_neo4j(session, preset_id, clean=clean)
+        bump_graph_revision()
         if backup:
             result["backup_preset_id"] = backup["preset_id"]
         return result
@@ -305,6 +356,8 @@ def api_save_preset(preset: PresetCreate, session = Depends(get_db)):
     """Export current Neo4j graph into a new preset JSON file."""
     try:
         return save_current_graph_as_preset(session, preset.id, preset.name, preset.description or "")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -376,6 +429,7 @@ def api_reset_seed(request: Request = None, session = Depends(get_db)):
         if record and record["total"] > 0 and record["seed_marker"] == 0:
             backup = create_auto_backup(session, "E2E reset-seed 직전 자동 백업")
         subprocess.run([sys.executable, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'scripts', 'seed.py'))], check=True)
+        bump_graph_revision()
         return {"status": "success", "backup": backup}
 
 
