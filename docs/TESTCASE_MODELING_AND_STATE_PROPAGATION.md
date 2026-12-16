@@ -2,7 +2,7 @@
 
 **Document Version:** 2.0.0  
 **Target Audience:** Senior AI Coding Agents & QA Engineers  
-**Related Documents:** [AI_IMPLEMENTATION_SPEC.md](file:///e:/Workspace/coveragemap/AI_IMPLEMENTATION_SPEC.md), [UI_UX_DESIGN_SYSTEM.md](file:///e:/Workspace/coveragemap/UI_UX_DESIGN_SYSTEM.md)
+**Related Documents:** [AI_IMPLEMENTATION_SPEC.md](../AI_IMPLEMENTATION_SPEC.md), [UI_UX_DESIGN_SYSTEM.md](../UI_UX_DESIGN_SYSTEM.md)
 
 ---
 

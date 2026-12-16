@@ -126,7 +126,7 @@ UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= 
 - 4단계 상태 라벨은 `t.status.{Untested|Passed|Failed|Blocked}`를 사용합니다.
 
 ### 3.5. TestCase 모델링 및 연쇄 상태 전파 규격 (TestCase Modeling & State Propagation)
-세부 구현 명세 및 아키텍처 배경은 **[docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md)**를 준수합니다.
+세부 구현 명세 및 아키텍처 배경은 **[docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](./docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md)**를 준수합니다.
 - **노드 라벨(9종) 및 엣지 타입(7종) 단일 표준 (`frontend/src/utils/constants.ts`)**:
   - **9종 노드 라벨 (`NODE_LABEL_OPTIONS`)**: `Feature`, `Screen`, `Popup`, `Component`, `Content`, `System`, `Data`, `TestCase`, `Node`.
   - **7종 엣지 타입 (`EDGE_TYPE_OPTIONS` / `QUICK_CONNECT_EDGE_TYPES`)**: `Transition`, `Contains`, `Displays`, `Depends_On`, `Triggers`, `Tests`, `Return`.
@@ -176,10 +176,10 @@ UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= 
 - **리소스 뱃지(LangKey, Sound 등)**: 결함이 발생해도 화면 전환 자체는 동작하므로 다음 노드를 `Blocked`시키지 않고, 해당 노드에만 **주의(⚠️ 앰버 테두리)** 및 동적 결함 칩을 표시합니다.
 - **글로벌 배지 인터랙션 및 화면 단위 다국어 스코프 감사**:
   - 배지 호버 시 캔버스 중앙에 글로벌 노드를 강제 소환(Teleportation)하거나 카메라 뷰포트를 이동시키지 않으며, 포털 가이드 툴팁(`app-tooltip`)과 기존 노출 노드의 외곽선 하이라이트(`.hovered-global-neighbor`)만 제공합니다.
-  - 전역 다국어/사운드/네트워크 관점의 영향도 탐색은 우측 `Globals` 탭의 다중 전역 노드 Impact Overlay(최대 5슬롯 OR/AND 필터 및 격리 보기)로 일원화하며, 에이전트/API 레벨에서는 `GET /api/qa/audit-cross-cutting?aspect=Localization&scope_root_id=...`(MCP `audit_cross_cutting`)를 통해 특정 화면과 하위 자식 컴포넌트 범위의 커버리지 감사를 수행합니다 (세부 5대 문자 세트 위험군 가이드는 [docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md) 6장 참조).
+  - 전역 다국어/사운드/네트워크 관점의 영향도 탐색은 우측 `Globals` 탭의 다중 전역 노드 Impact Overlay(최대 5슬롯 OR/AND 필터 및 격리 보기)로 일원화하며, 에이전트/API 레벨에서는 `GET /api/qa/audit-cross-cutting?aspect=Localization&scope_root_id=...`(MCP `audit_cross_cutting`)를 통해 특정 화면과 하위 자식 컴포넌트 범위의 커버리지 감사를 수행합니다 (세부 5대 문자 세트 위험군 가이드는 [docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](./docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md) 6장 참조).
 
 ### 4.4. 변경 영향도 강조 및 수정 전파 (Change Impact Ripple Highlight)
-- **배경 및 목적**: 개발팀의 기획/UI 변경이 발생했을 때, 테스터가 재검증(Regression) 범위를 즉각 인지할 수 있도록 수정된 노드 및 후속 영향 경로를 시각적으로 강조합니다 ([docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md Section 7](file:///e:/Workspace/coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md#7-변경-영향도-강조-및-수정-전파-기능-change-impact-ripple-highlight) 참조).
+- **배경 및 목적**: 개발팀의 기획/UI 변경이 발생했을 때, 테스터가 재검증(Regression) 범위를 즉각 인지할 수 있도록 수정된 노드 및 후속 영향 경로를 시각적으로 강조합니다 ([docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md Section 7](./docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md#7-변경-영향도-강조-및-수정-전파-기능-change-impact-ripple-highlight) 참조).
 - **순수 CSS 시각 효과 (Zero-JS Styling)**:
   - 수정된 노드(`properties.is_modified: true`, `POST /api/nodes/{id}/mark-modified`): `.node-modified-pulse` CSS 클래스(바이올렛 테두리 및 펄스 글로우) 및 동적 알약 칩(`✨ [Spec Updated]`).
   - 다운스트림 영향권 노드/엣지: 변경 노드에서 나가는 방향으로 `Return`을 제외하고 **최대 2 hop**까지 `.highlight-affected` 스타일을 적용해 영향도 전파를 시각화하며, 영향받는 자식 컴포넌트를 품은 접힌 부모 `Screen`(`isCollapsed: true`)에도 `.highlight-affected` 및 `.parent-collapse-impact-summary` 배지를 상향 롤업합니다.

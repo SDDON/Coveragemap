@@ -7,27 +7,32 @@ export interface DomainFilterBarProps {
   nodes: CoverageNode[];
   selectedDomain: string | null;
   isDomainIsolated: boolean;
+  isDomainCompact?: boolean;
   onSelectDomain: (domain: string | null) => void;
   onToggleDomainIsolate: () => void;
+  onToggleDomainCompact?: () => void;
 }
 
 export const DomainFilterBar: React.FC<DomainFilterBarProps> = ({
   nodes,
   selectedDomain,
   isDomainIsolated,
+  isDomainCompact = true,
   onSelectDomain,
   onToggleDomainIsolate,
+  onToggleDomainCompact,
 }) => {
   const { domainGroups, unassignedCount, unassignedFailed } = useMemo(() => {
     const map = new Map<string, { count: number; hasFailed: boolean }>();
+    const nodeById = new Map<string, CoverageNode>(nodes.map(n => [n.id, n]));
     let uCount = 0;
     let uFailed = false;
 
     for (const n of nodes) {
       const isGlobal = String(n.data?.properties?.is_global ?? n.data?.is_global ?? '').toLowerCase() === 'true';
       if (isGlobal) continue;
-      // 상위(루트) 노드 단위로 카운트하되, 자식만 도메인이 있는 경우도 집계에 반영
-      const dom = getEffectiveNodeDomain(n, nodes);
+      // 상위(루트) 노드 단위로 카운트하되, 자식만 도메인이 있는 경우도 집계에 반영 (Map 기반 O(N) 조회)
+      const dom = getEffectiveNodeDomain(n, nodeById);
       const isFailed = n.data?.test_status === 'Failed';
       if (dom) {
         const entry = map.get(dom) || { count: 0, hasFailed: false };
@@ -111,14 +116,26 @@ export const DomainFilterBar: React.FC<DomainFilterBarProps> = ({
           )}
         </div>
         {selectedDomain !== null && (
-          <button
-            type="button"
-            className={`domain-isolate-btn domain-isolate-toggle-btn${isDomainIsolated ? ' active' : ''}`}
-            title={t.domain.isolateTitle}
-            onClick={onToggleDomainIsolate}
-          >
-            {isDomainIsolated ? t.domain.isolateOn : t.domain.isolateOff}
-          </button>
+          <div className="domain-mode-actions">
+            {onToggleDomainCompact && (
+              <button
+                type="button"
+                className={`domain-compact-btn domain-compact-toggle-btn${isDomainCompact ? ' active' : ''}`}
+                title={t.domain.compactTitle}
+                onClick={onToggleDomainCompact}
+              >
+                {isDomainCompact ? t.domain.compactOn : t.domain.compactOff}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`domain-isolate-btn domain-isolate-toggle-btn${isDomainIsolated ? ' active' : ''}`}
+              title={t.domain.isolateTitle}
+              onClick={onToggleDomainIsolate}
+            >
+              {isDomainIsolated ? t.domain.isolateOn : t.domain.isolateOff}
+            </button>
+          </div>
         )}
       </div>
     </div>

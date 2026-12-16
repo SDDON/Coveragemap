@@ -44,6 +44,7 @@ import {
 } from './components/CanvasOverlays';
 import { calculateEdgeBundling } from './utils/edgeBundling';
 import { computeDomainScope, getSmartDefaultEdgeType } from './utils/graphScopes';
+import { computeDomainCompactPositions } from './utils/domainCompactLayout';
 import { FILTERABLE_NODE_TYPES } from './utils/constants';
 import { api, getLastLocalMutationAt } from './api/client';
 import { useUndoStack } from './hooks/useUndoStack';
@@ -77,6 +78,11 @@ export default function App() {
   const [hideUnconnectedEdges, setHideUnconnectedEdges] = useState<boolean>(false);
   const [selectedDomain, setSelectedDomain] = useState<string | null>(null);
   const [isDomainIsolated, setIsDomainIsolated] = useState<boolean>(false);
+  // 도메인 칩 클릭 시 원본 DB 좌표를 훼손하지 않고 화면 비율에 맞춰 임시 재배치하는 모드 (기본 ON)
+  const [isDomainCompact, setIsDomainCompact] = useState<boolean>(true);
+  const baseRootPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const hoverNodeRafRef = useRef<number | null>(null);
+  const hoverEdgeRafRef = useRef<number | null>(null);
   const [aliases, setAliases] = useState<string[]>([]);
   const [globalNodesList, setGlobalNodesList] = useState<ApiNode[]>([]);
 
@@ -185,7 +191,7 @@ export default function App() {
 
   const { rootCauseScope } = useFocusContext({
     nodes, edges, setNodes, setEdges, selectedNode, selectedEdge, hoveredNode, hoveredEdge, maxDepth, searchQuery,
-    pinnedFocusNodeId, tracedRootNodeId, scopedAuditRootId: null, activeImpacts, impactFilterOperator, hasImpactOverlay, selectedDomain, graphVersion, isDraggingRef,
+    pinnedFocusNodeId, tracedRootNodeId, scopedAuditRootId: null, activeImpacts, impactFilterOperator, hasImpactOverlay, selectedDomain, isDomainIsolated, isDomainCompact, graphVersion, isDraggingRef,
   });
 
   const {
@@ -244,6 +250,11 @@ export default function App() {
     setIsCreatingNode(true);
     setRightPanelTab('edit');
   }, [filterText, selectedDomain, setNodes, setEdges, setModifiedNoteDraft]);
+
+  // 워크스페이스 필터(filterText) 전환 시 이전 서브그래프의 원본 좌표 스냅샷을 비웁니다.
+  useEffect(() => {
+    baseRootPositionsRef.current = new Map();
+  }, [filterText]);
 
   // 고정된 포커스 노드가 그래프 재로드/필터 변경으로 사라지면 고정 해제
   useEffect(() => {
@@ -564,6 +575,84 @@ export default function App() {
     [parentNodes]
   );
 
+  /**
+   * 임시 도메인 컴팩트 뷰 진입 전 보관해 둔 원본 루트 노드 좌표를 100% 복원하고 스냅샷을 비웁니다.
+   */
+  const restoreBaseRootPositions = useCallback(() => {
+    if (baseRootPositionsRef.current.size === 0) return;
+    const snap = baseRootPositionsRef.current;
+    const restored = nodesRef.current.map(n => {
+      if (!n.parentId && snap.has(n.id)) {
+        const saved = snap.get(n.id)!;
+        return { ...n, position: { x: saved.x, y: saved.y } };
+      }
+      return n;
+    });
+    baseRootPositionsRef.current = new Map();
+    nodesRef.current = restored;
+    setNodes(restored);
+  }, [setNodes]);
+
+  /**
+   * 선택한 도메인에 대해 내부 연관 클러스터(예: A1 ➔ A15) 우선 인접 배치 + 독립 노드 다열 그리드 줄바꿈 좌표를
+   * 비파괴적 임시 뷰로 즉시 적용합니다 (Neo4j layout_x/layout_y 미수정).
+   */
+  const applyDomainCompactView = useCallback((domain: string, excludeHubs: boolean) => {
+    const current = nodesRef.current;
+    if (!domain || current.length === 0) return;
+
+    const snap = baseRootPositionsRef.current;
+    for (const n of current) {
+      if (!n.parentId && !snap.has(n.id)) {
+        snap.set(n.id, { x: n.position?.x || 0, y: n.position?.y || 0 });
+      }
+    }
+
+    // 도메인 A -> 도메인 B 전환 시 이전 컴팩트 좌표가 남지 않도록 먼저 스냅샷 원본 좌표로 정규화한 뒤 계산합니다.
+    const normalizedNodes = current.map(n => {
+      if (!n.parentId && snap.has(n.id)) {
+        const saved = snap.get(n.id)!;
+        return { ...n, position: { x: saved.x, y: saved.y } };
+      }
+      return n;
+    });
+
+    const { positionsByNodeId } = computeDomainCompactPositions(
+      domain,
+      normalizedNodes,
+      edgesRef.current,
+      { excludeHubs }
+    );
+
+    const nextNodes = normalizedNodes.map(n => {
+      if (!n.parentId && positionsByNodeId.has(n.id)) {
+        const pos = positionsByNodeId.get(n.id)!;
+        return { ...n, position: { x: pos.x, y: pos.y } };
+      }
+      return n;
+    });
+
+    nodesRef.current = nextNodes;
+    setNodes(nextNodes);
+  }, [setNodes]);
+
+  // 도메인 컴팩트 뷰가 켜진 상태에서 부모 그룹 접기/펼치기 또는 노드 추가/복제가 일어나면 겹침이 없도록 즉시 재패킹합니다.
+  const prevStructuralForCompactRef = useRef<string>(nodesStructuralKey);
+  useEffect(() => {
+    if (prevStructuralForCompactRef.current === nodesStructuralKey) return;
+    prevStructuralForCompactRef.current = nodesStructuralKey;
+    if (!loading && selectedDomain && isDomainCompact) {
+      applyDomainCompactView(selectedDomain, isDomainIsolated);
+    }
+  }, [nodesStructuralKey, loading, selectedDomain, isDomainCompact, isDomainIsolated, applyDomainCompactView]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverNodeRafRef.current !== null) cancelAnimationFrame(hoverNodeRafRef.current);
+      if (hoverEdgeRafRef.current !== null) cancelAnimationFrame(hoverEdgeRafRef.current);
+    };
+  }, []);
+
   // 도메인 칩 선택 및 격리 모드 전환 시 상단 HUD / 우측 Inspector 패널 가림 영역을 제외하고
   // 대상 도메인 노드들의 절대 좌표 바운딩 박스를 유효 캔버스 중앙에 정확히 배치합니다.
   const focusDomainCamera = useCallback((domain: string | null) => {
@@ -607,37 +696,32 @@ export default function App() {
         let maxY = -Infinity;
 
         targetIds.forEach(id => {
-          const nd = rfInstance.getNode(id) || nodeById.get(id);
+          const stateNd = nodeById.get(id);
+          const rfNd = rfInstance.getNode(id);
+          const nd = stateNd || rfNd;
           if (!nd) return;
-          const internalNd = rfInstance.getInternalNode?.(id);
+          // 임시 뷰 재배치 직후 React Flow 내부 positionAbsolute 반영 지연과 무관하게 최신 nodesRef 좌표 체인으로 절대 좌표를 산출합니다.
           let absX = nd.position.x;
           let absY = nd.position.y;
-          if (
-            internalNd?.internals?.positionAbsolute &&
-            Number.isFinite(internalNd.internals.positionAbsolute.x) &&
-            Number.isFinite(internalNd.internals.positionAbsolute.y)
-          ) {
-            absX = internalNd.internals.positionAbsolute.x;
-            absY = internalNd.internals.positionAbsolute.y;
-          } else {
-            let currParentId = nd.parentId;
-            const visited = new Set<string>();
-            while (currParentId && !visited.has(currParentId)) {
-              visited.add(currParentId);
-              const pNode = rfInstance.getNode(currParentId) || nodeById.get(currParentId);
-              if (!pNode) break;
-              absX += pNode.position.x;
-              absY += pNode.position.y;
-              currParentId = pNode.parentId;
-            }
+          let currParentId = nd.parentId;
+          const visited = new Set<string>();
+          while (currParentId && !visited.has(currParentId)) {
+            visited.add(currParentId);
+            const pNode = nodeById.get(currParentId) || rfInstance.getNode(currParentId);
+            if (!pNode) break;
+            absX += pNode.position.x;
+            absY += pNode.position.y;
+            currParentId = pNode.parentId;
           }
           const isExpandedGroup = Boolean(nd.data?.hasChildren && !nd.data?.isCollapsed);
           const w =
+            rfNd?.measured?.width ||
             nd.measured?.width ||
             Number(nd.width) ||
             Number(nd.style?.width) ||
             (isExpandedGroup ? 420 : 240);
           const h =
+            rfNd?.measured?.height ||
             nd.measured?.height ||
             Number(nd.height) ||
             Number(nd.style?.height) ||
@@ -739,6 +823,7 @@ export default function App() {
     hasImpactOverlay ? 'has-impact' : '',
     hasImpactOverlay && isImpactIsolated ? 'is-isolated' : '',
     selectedDomain ? 'domain-active' : '',
+    selectedDomain && isDomainCompact ? 'domain-compact' : '',
     selectedDomain && isDomainIsolated ? 'domain-isolated' : '',
     hideUnconnectedEdges ? 'hide-unconnected-edges' : '',
     isConnecting ? 'react-flow--connecting' : '',
@@ -746,6 +831,30 @@ export default function App() {
 
   return (
     <div style={{ width: '100vw', height: '100vh', position: 'relative' }}>
+      {/* 간선마다 개별 <defs><marker>를 중복 생성하지 않도록 공유 SVG 화살표 마커를 단일 정의합니다. */}
+      <svg width="0" height="0" style={{ position: 'absolute', pointerEvents: 'none' }} aria-hidden="true">
+        <defs>
+          <marker id="cm-marker-default" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="rgba(148, 163, 184, 0.85)" />
+          </marker>
+          <marker id="cm-marker-passed" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#22c55e" />
+          </marker>
+          <marker id="cm-marker-failed" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#ef4444" />
+          </marker>
+          <marker id="cm-marker-blocked" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b" />
+          </marker>
+          <marker id="cm-marker-active" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb" />
+          </marker>
+          <marker id="cm-marker-contains-active" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#3b82f6" />
+          </marker>
+        </defs>
+      </svg>
+
       <WorkspaceSelectorOverlay
         show={filterText === '' && !showAllDomains && aliases.length > 0}
         aliases={aliases}
@@ -784,6 +893,10 @@ export default function App() {
         onNodeDragStart={() => { isDraggingRef.current = true; }}
         onNodeDragStop={(_, node) => {
           isDraggingRef.current = false;
+          // 임시 도메인 컴팩트 뷰 활성 중에는 자유 드래그는 허용하되 원본 DB 영속 좌표(layout_x, layout_y)는 덮어쓰지 않습니다.
+          if (selectedDomain && isDomainCompact) {
+            return;
+          }
           if (node && !node.parentId && Number.isFinite(node.position?.x) && Number.isFinite(node.position?.y)) {
             const nextX = Math.round(node.position.x * 100) / 100;
             const nextY = Math.round(node.position.y * 100) / 100;
@@ -851,10 +964,44 @@ export default function App() {
           window.dispatchEvent(new CustomEvent('selectBadgeNode', { detail: null }));
         }}
         onPaneContextMenu={e => { e.preventDefault(); setContextMenu({ x: e.clientX, y: e.clientY, show: true }); }}
-        onNodeMouseEnter={(_, node) => setHoveredNode(node.id)}
-        onNodeMouseLeave={() => setHoveredNode(null)}
-        onEdgeMouseEnter={(_, edge) => setHoveredEdge(edge.id)}
-        onEdgeMouseLeave={() => setHoveredEdge(null)}
+        onNodeMouseEnter={(_, node) => {
+          if (hoverNodeRafRef.current !== null) {
+            cancelAnimationFrame(hoverNodeRafRef.current);
+            hoverNodeRafRef.current = null;
+          }
+          if (isConnecting) {
+            setHoveredNode(prev => (prev === node.id ? prev : node.id));
+            return;
+          }
+          hoverNodeRafRef.current = requestAnimationFrame(() => {
+            hoverNodeRafRef.current = null;
+            setHoveredNode(prev => (prev === node.id ? prev : node.id));
+          });
+        }}
+        onNodeMouseLeave={() => {
+          if (hoverNodeRafRef.current !== null) {
+            cancelAnimationFrame(hoverNodeRafRef.current);
+            hoverNodeRafRef.current = null;
+          }
+          setHoveredNode(prev => (prev === null ? prev : null));
+        }}
+        onEdgeMouseEnter={(_, edge) => {
+          if (hoverEdgeRafRef.current !== null) {
+            cancelAnimationFrame(hoverEdgeRafRef.current);
+            hoverEdgeRafRef.current = null;
+          }
+          hoverEdgeRafRef.current = requestAnimationFrame(() => {
+            hoverEdgeRafRef.current = null;
+            setHoveredEdge(prev => (prev === edge.id ? prev : edge.id));
+          });
+        }}
+        onEdgeMouseLeave={() => {
+          if (hoverEdgeRafRef.current !== null) {
+            cancelAnimationFrame(hoverEdgeRafRef.current);
+            hoverEdgeRafRef.current = null;
+          }
+          setHoveredEdge(prev => (prev === null ? prev : null));
+        }}
         connectionMode={ConnectionMode.Loose}
         className={canvasClassName}
         deleteKeyCode={['Backspace', 'Delete']}
@@ -870,11 +1017,28 @@ export default function App() {
               filterText={filterText}
               showAllDomains={showAllDomains}
               onAddNode={() => startCreateNode()}
-              onSwitchWorkspace={() => { fetchAliases(); setFilterText(''); setShowAllDomains(false); localStorage.removeItem('savedWorkspace'); localStorage.removeItem('savedShowAll'); }}
+              onSwitchWorkspace={() => {
+                baseRootPositionsRef.current = new Map();
+                setSelectedDomain(null);
+                setIsDomainIsolated(false);
+                fetchAliases();
+                setFilterText('');
+                setShowAllDomains(false);
+                localStorage.removeItem('savedWorkspace');
+                localStorage.removeItem('savedShowAll');
+              }}
               onOpenPresets={() => setShowPresetManager(true)}
               onOpenHelp={() => setShowHelp(true)}
               onQuickFind={handleQuickFind}
-              onRelayout={relayoutFocused}
+              onRelayout={() => {
+                if (selectedDomain && isDomainCompact) {
+                  applyDomainCompactView(selectedDomain, isDomainIsolated);
+                  focusDomainCamera(selectedDomain);
+                  return;
+                }
+                baseRootPositionsRef.current = new Map();
+                void relayoutFocused();
+              }}
               hasParentNodes={parentNodes.length > 0}
               allParentsCollapsed={allParentsCollapsed}
               onToggleCollapseAll={() => {
@@ -888,16 +1052,43 @@ export default function App() {
               nodes={nodes}
               selectedDomain={selectedDomain}
               onSelectDomain={domain => {
-                setSelectedDomain(domain);
-                if (!domain) {
+                if (domain) {
+                  const nextCompact = selectedDomain === null ? true : isDomainCompact;
+                  setSelectedDomain(domain);
+                  setIsDomainCompact(nextCompact);
+                  if (nextCompact) {
+                    applyDomainCompactView(domain, isDomainIsolated);
+                  }
+                  focusDomainCamera(domain);
+                } else {
+                  setSelectedDomain(null);
                   setIsDomainIsolated(false);
+                  setIsDomainCompact(true);
+                  restoreBaseRootPositions();
+                  focusDomainCamera(null);
                 }
-                focusDomainCamera(domain);
               }}
               isDomainIsolated={isDomainIsolated}
               onToggleDomainIsolate={() => {
-                setIsDomainIsolated(prev => !prev);
+                const nextIsolated = !isDomainIsolated;
+                setIsDomainIsolated(nextIsolated);
                 if (selectedDomain) {
+                  if (isDomainCompact) {
+                    applyDomainCompactView(selectedDomain, nextIsolated);
+                  }
+                  focusDomainCamera(selectedDomain);
+                }
+              }}
+              isDomainCompact={isDomainCompact}
+              onToggleDomainCompact={() => {
+                const nextCompact = !isDomainCompact;
+                setIsDomainCompact(nextCompact);
+                if (selectedDomain) {
+                  if (nextCompact) {
+                    applyDomainCompactView(selectedDomain, isDomainIsolated);
+                  } else {
+                    restoreBaseRootPositions();
+                  }
                   focusDomainCamera(selectedDomain);
                 }
               }}
@@ -991,6 +1182,9 @@ export default function App() {
         isOpen={showPresetManager}
         onClose={() => setShowPresetManager(false)}
         onPresetLoaded={() => {
+          baseRootPositionsRef.current = new Map();
+          setSelectedDomain(null);
+          setIsDomainIsolated(false);
           nodesRef.current = [];
           setFilterText('');
           setShowAllDomains(true);

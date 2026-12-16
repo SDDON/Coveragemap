@@ -66,7 +66,7 @@ cd backend && uv run uvicorn main:app --port 8190 --reload
   "coveragemap": {
     "command": "uv",
     "args": ["run", "python", "server.py"],
-    "cwd": "e:/Workspace/coveragemap/mcp_server"
+    "cwd": "<path-to-coveragemap>/mcp_server"
   }
 }
 ```

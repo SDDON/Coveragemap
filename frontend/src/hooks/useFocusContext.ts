@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { Dispatch, SetStateAction, MutableRefObject } from 'react';
 import { CoverageNode, CoverageEdge, CoverageEdgeData, ActiveImpactItem, ImpactFilterOperator } from '../types';
 import {
@@ -30,6 +30,8 @@ export interface UseFocusContextProps {
   impactFilterOperator: ImpactFilterOperator;
   hasImpactOverlay: boolean;
   selectedDomain?: string | null;
+  isDomainIsolated?: boolean;
+  isDomainCompact?: boolean;
   graphVersion: number;
   isDraggingRef: MutableRefObject<boolean>;
 }
@@ -52,24 +54,52 @@ export function useFocusContext({
   impactFilterOperator,
   hasImpactOverlay,
   selectedDomain = null,
+  isDomainIsolated = false,
+  isDomainCompact = false,
   graphVersion,
   isDraggingRef,
 }: UseFocusContextProps) {
-  // 부모 노드의 접힘(isCollapsed) 상태 키 — 접기/펼치기 시 부모 영향도 하이라이트 및 요약 칩 재계산 트리거
-  const collapsedKey = useMemo(
-    () => nodes.map(n => `${n.id}:${n.data?.isCollapsed ? 1 : 0}`).join(','),
+  const latestNodesRef = useRef<CoverageNode[]>(nodes);
+  const latestEdgesRef = useRef<CoverageEdge[]>(edges);
+  latestNodesRef.current = nodes;
+  latestEdgesRef.current = edges;
+
+  // 드래그 위치(position)나 className만 바뀔 때는 하이라이트 스코프 재계산 및 setNodes 연쇄 폭포수가 돌지 않도록 의미적 입력 키만 추출합니다.
+  const nodesFocusKey = useMemo(
+    () =>
+      nodes
+        .map(n => {
+          const mod = n.data?.properties?.is_modified ?? n.data?.is_modified ? 1 : 0;
+          const dom = String(n.data?.properties?.domain ?? n.data?.domain ?? '');
+          const aliasKey = Array.isArray(n.data?.aliases) ? n.data.aliases.join(',') : '';
+          const badgeKey = Array.isArray(n.data?.badges) ? n.data.badges.map(b => b.id).join(',') : '';
+          return `${n.id}:${n.parentId || ''}:${n.hidden ? 1 : 0}:${n.data?.isCollapsed ? 1 : 0}:${n.data?.test_status || ''}:${mod}:${dom}:${n.data?.name || ''}:${aliasKey}:${badgeKey}`;
+        })
+        .join('|'),
     [nodes]
   );
+
   // 엣지 추가/삭제/타입/액션/속성 변경 키 — 엣지 연결 및 편집 즉시 Focus+Context 하이라이트 재계산 트리거
   const edgesKey = useMemo(() => getEdgesKey(edges), [edges]);
 
+  /* eslint-disable react-hooks/exhaustive-deps -- nodesFocusKey 및 edgesKey로 의미적 변경만 정밀 추적하여 좌표/클래스 변경 시 불필요한 재계산 방지 */
   const affectedScope = useMemo(
-    () => computeAffectedScope(nodes, edges, selectedNode?.id),
-    [nodes, edges, selectedNode?.id]
+    () => computeAffectedScope(latestNodesRef.current, latestEdgesRef.current, selectedNode?.id),
+    [nodesFocusKey, edgesKey, selectedNode?.id]
   );
-  const rootCauseScope = useMemo(() => computeRootCauseScope(tracedRootNodeId, nodes, edges), [tracedRootNodeId, nodes, edges]);
-  const scopedAuditScope = useMemo(() => computeScopedAuditScope(scopedAuditRootId, nodes, edges), [scopedAuditRootId, nodes, edges]);
-  const domainScope = useMemo(() => computeDomainScope(selectedDomain, nodes, edges), [selectedDomain, nodes, edges]);
+  const rootCauseScope = useMemo(
+    () => computeRootCauseScope(tracedRootNodeId, latestNodesRef.current, latestEdgesRef.current),
+    [tracedRootNodeId, nodesFocusKey, edgesKey]
+  );
+  const scopedAuditScope = useMemo(
+    () => computeScopedAuditScope(scopedAuditRootId, latestNodesRef.current, latestEdgesRef.current),
+    [scopedAuditRootId, nodesFocusKey, edgesKey]
+  );
+  const domainScope = useMemo(
+    () => computeDomainScope(selectedDomain, latestNodesRef.current, latestEdgesRef.current),
+    [selectedDomain, nodesFocusKey, edgesKey]
+  );
+  /* eslint-enable react-hooks/exhaustive-deps */
 
   // React Flow ResizeObserver가 가시 노드의 초기 측정(measured)을 완료했는지 확인 (미측정 상태에서 setNodes로 노드 참조 교체 시 handleBounds가 초기화되는 경합 방지)
   const allNodesMeasured = useMemo(
@@ -77,8 +107,28 @@ export function useFocusContext({
     [nodes]
   );
 
+  const selectedNodeId = selectedNode?.id || null;
+  const selectedNodeParentId = selectedNode?.parentId || null;
+  const isSelectedGlobal = selectedNode?.data?.properties?.is_global === 'true';
+  const selectedEdgeId = selectedEdge?.id || null;
+  const selectedEdgeSource = selectedEdge?.source || null;
+  const selectedEdgeTarget = selectedEdge?.target || null;
+
   useEffect(() => {
     if (isDraggingRef.current) return;
+    const curNodes = latestNodesRef.current;
+    const rawEdges = latestEdgesRef.current;
+    if (curNodes.length === 0) return;
+
+    // 도메인 격리(isDomainIsolated) 또는 컴팩트 뷰(isDomainCompact) 상태에서는
+    // 화면에서 숨겨진 외부 허브/타 도메인 간선을 타고 BFS 하이라이트가 전파되어 숨긴 노드를 깨우지 않도록 탐색 간선을 제한합니다.
+    const curEdges =
+      selectedDomain && isDomainIsolated
+        ? rawEdges.filter(e => domainScope.domainInternalEdgeIds.has(e.id))
+        : selectedDomain && isDomainCompact
+          ? rawEdges.filter(e => domainScope.domainEdgeIds.has(e.id))
+          : rawEdges;
+
     const activeNodes = new Set<string>();
     const relatedNodes = new Set<string>();
     const incoming = new Set<string>();
@@ -86,10 +136,45 @@ export function useFocusContext({
     const edgeHighlights = new Set<string>();
     const relatedEdges = new Set<string>();
 
+    // 단일 O(N + E) 사전 인덱싱으로 루프 내 선형 filter/find를 모두 제거합니다.
+    const nodeById = new Map<string, CoverageNode>();
     const nodeCollapseMap = new Map<string, { parentId?: string; isCollapsed?: boolean }>();
-    nodes.forEach(n => {
+    const childrenByParentId = new Map<string, CoverageNode[]>();
+    const containsEdgesByPair = new Map<string, string[]>();
+
+    for (const n of curNodes) {
+      nodeById.set(n.id, n);
       nodeCollapseMap.set(n.id, { parentId: n.parentId, isCollapsed: Boolean(n.data?.isCollapsed) });
-    });
+      if (n.parentId) {
+        let arr = childrenByParentId.get(n.parentId);
+        if (!arr) {
+          arr = [];
+          childrenByParentId.set(n.parentId, arr);
+        }
+        arr.push(n);
+      }
+    }
+
+    for (const ce of curEdges) {
+      const et = String(ce.data?.type || ce.label || '').toLowerCase();
+      if (et === 'contains' || et === 'has') {
+        const pairKey = `${ce.source}->${ce.target}`;
+        let list = containsEdgesByPair.get(pairKey);
+        if (!list) {
+          list = [];
+          containsEdgesByPair.set(pairKey, list);
+        }
+        list.push(ce.id);
+      }
+    }
+
+    const highlightContains = (parentId: string, childId: string) => {
+      const ids = containsEdgesByPair.get(`${parentId}->${childId}`);
+      if (ids) {
+        for (const id of ids) edgeHighlights.add(id);
+      }
+    };
+
     const getProxyEdgeInfo = (e: CoverageEdge) => {
       const sInfo = nodeCollapseMap.get(e.source);
       const tInfo = nodeCollapseMap.get(e.target);
@@ -105,12 +190,12 @@ export function useFocusContext({
 
     const trimmedQuery = searchQuery.trim();
     const searchSeeds = trimmedQuery
-      ? nodes.filter(n => matchesNodeSearchQuery(n, trimmedQuery, nodes))
+      ? curNodes.filter(n => matchesNodeSearchQuery(n, trimmedQuery, nodeById))
       : [];
     const searchSeedIds = new Set(searchSeeds.map(s => s.id));
 
     const searchMatchedEdges = trimmedQuery
-      ? edges.filter(e => {
+      ? curEdges.filter(e => {
           const q = trimmedQuery.toLowerCase();
           const qClean = q.replace(/^#+/, '').trim();
           const rawType = String(e.data?.type || '');
@@ -144,25 +229,19 @@ export function useFocusContext({
       : [];
     const searchMatchedEdgeIds = new Set(searchMatchedEdges.map(e => e.id));
     const hasSearchMatch = searchSeeds.length > 0 || searchMatchedEdges.length > 0;
-    const hasPinnedFocus = Boolean(pinnedFocusNodeId && nodes.some(n => n.id === pinnedFocusNodeId));
-    const isSelectedGlobal = selectedNode?.data?.properties?.is_global === 'true';
+    const hasPinnedFocus = Boolean(pinnedFocusNodeId && nodeById.has(pinnedFocusNodeId));
 
     const addGlobalHolders = (globalId: string) => {
-      nodes.forEach(n => {
+      for (const n of curNodes) {
         const badges = n.data?.badges || [];
         if (badges.some(b => b.id === globalId)) {
           activeNodes.add(n.id);
           if (n.parentId) {
             activeNodes.add(n.parentId);
-            edges.forEach(ce => {
-              const et = String(ce.data?.type || ce.label || '').toLowerCase();
-              if ((et === 'contains' || et === 'has') && ce.source === n.parentId && ce.target === n.id) {
-                edgeHighlights.add(ce.id);
-              }
-            });
+            highlightContains(n.parentId, n.id);
           }
         }
-      });
+      }
     };
 
     if (scopedAuditScope.nodeIds.size > 0) {
@@ -181,7 +260,7 @@ export function useFocusContext({
         }
       }
       if (baseSeeds.length > 0) {
-        const scope = computeContentFocusScope(baseSeeds, nodes, edges, maxDepth);
+        const scope = computeContentFocusScope(baseSeeds, curNodes, curEdges, maxDepth);
         scope.activeNodes.forEach(id => activeNodes.add(id));
         scope.incoming.forEach(id => incoming.add(id));
         scope.outgoing.forEach(id => outgoing.add(id));
@@ -200,21 +279,11 @@ export function useFocusContext({
           const tParentId = nodeCollapseMap.get(me.target)?.parentId;
           if (sParentId) {
             activeNodes.add(sParentId);
-            edges.forEach(ce => {
-              const et = String(ce.data?.type || ce.label || '').toLowerCase();
-              if ((et === 'contains' || et === 'has') && ce.source === sParentId && ce.target === me.source) {
-                edgeHighlights.add(ce.id);
-              }
-            });
+            highlightContains(sParentId, me.source);
           }
           if (tParentId) {
             activeNodes.add(tParentId);
-            edges.forEach(ce => {
-              const et = String(ce.data?.type || ce.label || '').toLowerCase();
-              if ((et === 'contains' || et === 'has') && ce.source === tParentId && ce.target === me.target) {
-                edgeHighlights.add(ce.id);
-              }
-            });
+            highlightContains(tParentId, me.target);
           }
         });
       }
@@ -222,63 +291,63 @@ export function useFocusContext({
       // 상태 마킹 시 포커스 유지 규칙:
       // pinnedFocusNodeId 또는 searchQuery 활성 상태에서는 주변 노드/엣지를 클릭해 selectedNode/selectedEdge가 바뀌어도
       // BFS 시드를 덮어쓰지 않고 유지하며, 현재 클릭해 편집 중인 대상도 선명하게 표시합니다.
-      if (selectedNode) {
-        if (isSelectedGlobal) addGlobalHolders(selectedNode.id);
+      if (selectedNodeId) {
+        if (isSelectedGlobal) addGlobalHolders(selectedNodeId);
         else {
-          activeNodes.add(selectedNode.id);
-          if (selectedNode.parentId) activeNodes.add(selectedNode.parentId);
-          edges.forEach(e => {
-            if ((e.source === selectedNode.id && activeNodes.has(e.target)) || (e.target === selectedNode.id && activeNodes.has(e.source))) {
+          activeNodes.add(selectedNodeId);
+          if (selectedNodeParentId) activeNodes.add(selectedNodeParentId);
+          for (const e of curEdges) {
+            if ((e.source === selectedNodeId && activeNodes.has(e.target)) || (e.target === selectedNodeId && activeNodes.has(e.source))) {
               edgeHighlights.add(e.id);
             }
-          });
+          }
         }
       }
-      if (selectedEdge) {
-        edgeHighlights.add(selectedEdge.id);
-        activeNodes.add(selectedEdge.source);
-        activeNodes.add(selectedEdge.target);
-        edges.forEach(e => {
+      if (selectedEdgeId && selectedEdgeSource && selectedEdgeTarget) {
+        edgeHighlights.add(selectedEdgeId);
+        activeNodes.add(selectedEdgeSource);
+        activeNodes.add(selectedEdgeTarget);
+        for (const e of curEdges) {
           const pInfo = getProxyEdgeInfo(e);
-          if (pInfo.proxyId === selectedEdge.id) {
+          if (pInfo.proxyId === selectedEdgeId) {
             edgeHighlights.add(e.id);
             activeNodes.add(pInfo.newSource);
             activeNodes.add(pInfo.newTarget);
           }
-        });
+        }
       }
-    } else if (selectedNode) {
-      if (isSelectedGlobal) addGlobalHolders(selectedNode.id);
+    } else if (selectedNodeId) {
+      if (isSelectedGlobal) addGlobalHolders(selectedNodeId);
       else {
-        const scope = computeContentFocusScope([selectedNode.id], nodes, edges, maxDepth);
+        const scope = computeContentFocusScope([selectedNodeId], curNodes, curEdges, maxDepth);
         scope.activeNodes.forEach(id => activeNodes.add(id));
         scope.incoming.forEach(id => incoming.add(id));
         scope.outgoing.forEach(id => outgoing.add(id));
         scope.edgeHighlights.forEach(eid => edgeHighlights.add(eid));
       }
-    } else if (selectedEdge) {
-      edgeHighlights.add(selectedEdge.id);
-      activeNodes.add(selectedEdge.source);
-      activeNodes.add(selectedEdge.target);
-      edges.forEach(e => {
+    } else if (selectedEdgeId && selectedEdgeSource && selectedEdgeTarget) {
+      edgeHighlights.add(selectedEdgeId);
+      activeNodes.add(selectedEdgeSource);
+      activeNodes.add(selectedEdgeTarget);
+      for (const e of curEdges) {
         const pInfo = getProxyEdgeInfo(e);
-        if (pInfo.proxyId === selectedEdge.id) {
+        if (pInfo.proxyId === selectedEdgeId) {
           edgeHighlights.add(e.id);
           activeNodes.add(pInfo.newSource);
           activeNodes.add(pInfo.newTarget);
         }
-      });
-      // Highlight sibling edges that point to the same target node to show the "Test Group"
-      edges.filter(e => e.target === selectedEdge.target && e.id !== selectedEdge.id).forEach(e => {
-        relatedEdges.add(e.id);
-        relatedNodes.add(e.source);
-      });
+        // Highlight sibling edges that point to the same target node to show the "Test Group"
+        if (e.target === selectedEdgeTarget && e.id !== selectedEdgeId) {
+          relatedEdges.add(e.id);
+          relatedNodes.add(e.source);
+        }
+      }
     }
 
     // Add hovered elements to active set (호버 시 또는 드래그 연결 직후 커서가 타겟 노드에 머물 때 연결 엣지 및 1-홉 이웃 노드가 즉시 활성 표시되도록 포함)
-    if (hoveredNode && !selectedNode) {
-      if (!selectedEdge && !hasPinnedFocus && !hasSearchMatch && !scopedAuditRootId) {
-        const hScope = computeContentFocusScope([hoveredNode], nodes, edges, 1);
+    if (hoveredNode && !selectedNodeId) {
+      if (!selectedEdgeId && !hasPinnedFocus && !hasSearchMatch && !scopedAuditRootId) {
+        const hScope = computeContentFocusScope([hoveredNode], curNodes, curEdges, 1);
         hScope.activeNodes.forEach(id => activeNodes.add(id));
         hScope.incoming.forEach(id => incoming.add(id));
         hScope.outgoing.forEach(id => outgoing.add(id));
@@ -288,20 +357,24 @@ export function useFocusContext({
       }
     }
     if (hoveredEdge) {
-      edges.forEach(e => {
+      for (const e of curEdges) {
         const pInfo = getProxyEdgeInfo(e);
         if (e.id === hoveredEdge || pInfo.proxyId === hoveredEdge) {
           edgeHighlights.add(e.id);
           activeNodes.add(pInfo.newSource);
           activeNodes.add(pInfo.newTarget);
         }
-      });
+      }
     }
+
+    const hasAnyFocus = Boolean(
+      selectedNodeId || selectedEdgeId || hasSearchMatch || hasPinnedFocus || hoveredNode || hoveredEdge || scopedAuditRootId
+    );
 
     const impactMatchedNodeSet = new Set<string>();
     if (hasImpactOverlay) {
-      nodes.forEach(n => {
-        const childNodes = n.data?.hasChildren ? nodes.filter(c => c.parentId === n.id) : [];
+      for (const n of curNodes) {
+        const childNodes = n.data?.hasChildren ? (childrenByParentId.get(n.id) || []) : [];
         const matching = activeImpacts.filter(item =>
           item.globalNodeId === n.id ||
           item.connectedIds.has(n.id) ||
@@ -309,7 +382,7 @@ export function useFocusContext({
         );
         const isMatched = impactFilterOperator === 'AND' ? matching.length === activeImpacts.length : matching.length >= 1;
         if (isMatched) impactMatchedNodeSet.add(n.id);
-      });
+      }
     }
 
     setNodes(nds => {
@@ -323,7 +396,7 @@ export function useFocusContext({
 
         // COLLAPSED_SCREEN_IMPACT_HIGHLIGHT_SPEC 4.1:
         // 접힌 부모 Screen(isCollapsed)의 하위 자식 컴포넌트가 글로벌 영향도(activeImpacts) 또는 스펙 변경 영향권(affectedScope)에 포함된 경우 상향 롤업
-        const childNodes = n.data?.hasChildren ? nds.filter(c => c.parentId === n.id) : [];
+        const childNodes = n.data?.hasChildren ? (childrenByParentId.get(n.id) || []) : [];
         const matchingImpacts = hasImpactOverlay
           ? activeImpacts.filter(item =>
               item.globalNodeId === n.id ||
@@ -356,17 +429,17 @@ export function useFocusContext({
             // 펼쳐진 부모 컨테이너 내부에 영향받는 자식이 있는 경우 격리 모드에서도 컨테이너 외곽선을 은은하게 유지
             cls += ' impact-parent-container';
           }
-          if (selectedNode?.id === n.id || hoveredNode === n.id) cls += ' active';
-          if (selectedNode?.id === n.id) cls += ' highlight-selected';
+          if (selectedNodeId === n.id || hoveredNode === n.id) cls += ' active';
+          if (selectedNodeId === n.id) cls += ' highlight-selected';
         } else if (activeNodes.has(n.id) || hoveredNode === n.id || isRootCauseNode) {
           cls += ' active';
-          if (selectedNode?.id === n.id) cls += ' highlight-selected';
+          if (selectedNodeId === n.id) cls += ' highlight-selected';
           if (searchSeedIds.has(n.id)) cls += ' highlight-search-match';
           if (outgoing.has(n.id)) cls += ' highlight-outgoing';
           if (incoming.has(n.id)) cls += ' highlight-incoming';
         } else if (relatedNodes.has(n.id)) {
           cls += ' related';
-        } else if (selectedNode || selectedEdge || hasSearchMatch || hasPinnedFocus || hoveredNode || hoveredEdge || scopedAuditRootId) {
+        } else if (hasAnyFocus) {
           cls += ' de-emphasized';
         }
 
@@ -384,18 +457,21 @@ export function useFocusContext({
 
         const prevSlots: Record<string, number> = n.data?.activeImpactSlots || {};
         const slotsChanged = Object.keys(prevSlots).length !== Object.keys(nextSlots).length || Object.keys(nextSlots).some(k => prevSlots[k] !== nextSlots[k]);
-        const nextCls = cls.trim();
-        if (
-          n.className !== nextCls ||
+        const dataChanged =
           (n.data?.impactedChildCount || 0) !== impactedChildCount ||
           Boolean(n.data?.isAffected) !== isNodeAffected ||
-          slotsChanged
-        ) {
+          slotsChanged;
+        const nextCls = cls.trim();
+
+        if (n.className !== nextCls || dataChanged) {
           changed = true;
+          // className만 변경되고 내부 data가 동일한 경우에는 n.data 참조를 그대로 보존하여 CoverageNode memo가 깨지지 않게 유지합니다!
           return {
             ...n,
             className: nextCls,
-            data: { ...n.data, impactedChildCount, isAffected: isNodeAffected, activeImpactSlots: nextSlots },
+            data: dataChanged
+              ? { ...n.data, impactedChildCount, isAffected: isNodeAffected, activeImpactSlots: nextSlots }
+              : n.data,
           };
         }
         return n;
@@ -423,7 +499,7 @@ export function useFocusContext({
           if (searchMatchedEdgeIds.has(e.id)) cls += ' highlight-search-match';
         }
         else if (!hasImpactOverlay && relatedEdges.has(e.id)) cls += ' related';
-        else if (!hasImpactOverlay && (selectedNode || selectedEdge || hasSearchMatch || hasPinnedFocus || hoveredNode || hoveredEdge || scopedAuditRootId)) cls += ' de-emphasized';
+        else if (!hasImpactOverlay && hasAnyFocus) cls += ' de-emphasized';
 
         // 논리 도메인 필터링 간선 클래스 (PROPOSAL_TAG_BASED_DOMAIN_GROUPING 4.1)
         if (selectedDomain && domainScope.domainEdgeIds.has(e.id)) {
@@ -441,8 +517,7 @@ export function useFocusContext({
         const nextCls = cls.trim();
         if (e.className !== nextCls) {
           changed = true;
-          // Clean up old markerColor prop if present
-          const nextData: CoverageEdgeData = e.data ? { ...e.data } : { test_status: 'Untested' };
+          const nextData: CoverageEdgeData | undefined = e.data;
           return { ...e, className: nextCls, data: nextData };
         }
         return e;
@@ -450,8 +525,12 @@ export function useFocusContext({
       return changed ? next : eds;
     });
   }, [
-    selectedNode,
-    selectedEdge,
+    selectedNodeId,
+    selectedNodeParentId,
+    isSelectedGlobal,
+    selectedEdgeId,
+    selectedEdgeSource,
+    selectedEdgeTarget,
     hoveredNode,
     hoveredEdge,
     maxDepth,
@@ -461,19 +540,19 @@ export function useFocusContext({
     impactFilterOperator,
     hasImpactOverlay,
     selectedDomain,
+    isDomainIsolated,
+    isDomainCompact,
     domainScope,
     affectedScope,
     rootCauseScope,
     scopedAuditScope,
     scopedAuditRootId,
-    collapsedKey,
+    nodesFocusKey,
     edgesKey,
     allNodesMeasured,
     graphVersion,
     setNodes,
     setEdges,
-    nodes,
-    edges,
     isDraggingRef,
   ]);
 

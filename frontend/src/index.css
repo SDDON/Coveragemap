@@ -111,7 +111,7 @@ body {
 }
 
 .has-selection .react-flow__node {
-  transition: opacity 0.3s ease, filter 0.3s ease;
+  transition: opacity 0.18s ease;
 }
 
 .custom-node-wrapper {
@@ -120,8 +120,6 @@ body {
 
 .custom-node {
   background: var(--node-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border-radius: 12px;
   padding: 16px;
   box-shadow: var(--node-shadow);
@@ -132,7 +130,7 @@ body {
   position: relative;
   overflow: hidden;
   border: 1px solid var(--node-border);
-  transition: all 0.2s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
   color: var(--text-main);
 }
 
@@ -251,7 +249,6 @@ body {
   gap: 6px;
   color: var(--text-main);
   transition: transform 0.1s, box-shadow 0.1s;
-  backdrop-filter: blur(4px);
   max-width: 100%;
   box-sizing: border-box;
 }
@@ -444,7 +441,7 @@ body {
   pointer-events: none !important;
 }
 .react-flow__edge {
-  transition: opacity 0.3s, stroke 0.3s;
+  transition: stroke 0.15s ease;
 }
 .react-flow__edge path.react-flow__edge-path {
   stroke: rgba(148, 163, 184, 0.5) !important; 
@@ -498,25 +495,23 @@ body {
   fill: #3b82f6 !important;
 }
 
-/* Focus + Context Dimming (Pure CSS) */
+/* Focus + Context Dimming (Pure CSS, GPU 알파 합성 전용 — 고비용 grayscale 픽셀 필터 제거) */
 .has-selection:not(.has-impact) .react-flow__node:not(.active):not(.related):not(.hovered-global-neighbor),
 .has-selection:not(.has-impact) .react-flow__edge:not(.active):not(.related):not(.hovered-global-neighbor) {
   opacity: 0.4;
-  filter: grayscale(80%) contrast(0.9);
 }
 .react-flow__node.active, .react-flow__edge.active,
 .react-flow__node.related, .react-flow__edge.related,
 .react-flow__node.hovered-global-neighbor, .react-flow__edge.hovered-global-neighbor,
 .react-flow__node.impact-highlighted, .react-flow__edge.impact-edge {
   opacity: 1;
-  filter: none;
 }
 /* Directional, Search & Selection Highlights - Pure Focus Ring without transform scale to protect Subflow coordinates */
 .react-flow__node.active > .custom-node-wrapper > .custom-node {
   box-shadow: 0 0 0 2px #3b82f6, 0 8px 20px rgba(37, 99, 235, 0.2) !important;
   border-color: #3b82f6 !important;
   transform: none !important;
-  transition: all 0.2s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .react-flow__node.highlight-incoming > .custom-node-wrapper > .custom-node {
@@ -1868,6 +1863,14 @@ select option {
   box-shadow: 0 0 6px rgba(239, 68, 68, 0.7);
   flex-shrink: 0;
 }
+.domain-mode-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.domain-compact-btn,
+.domain-compact-toggle-btn,
 .domain-isolate-btn,
 .domain-isolate-toggle-btn {
   padding: 4px 10px !important;
@@ -1878,6 +1881,12 @@ select option {
   background: #f1f5f9 !important;
   color: #334155 !important;
   cursor: pointer;
+}
+.domain-compact-btn.active,
+.domain-compact-toggle-btn.active {
+  background: #0f766e !important;
+  border-color: #115e59 !important;
+  color: #ffffff !important;
 }
 .domain-isolate-btn.active,
 .domain-isolate-toggle-btn.active {
@@ -1944,23 +1953,45 @@ select option {
 
 .react-flow.domain-active:not(.has-selection):not(.has-impact) .react-flow__node:not(.domain-matched):not(.domain-hub) {
   opacity: 0.15;
-  filter: grayscale(90%);
-  transition: opacity 0.25s ease, filter 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 .react-flow.domain-active:not(.has-selection):not(.has-impact) .react-flow__node.domain-hub:not(.domain-matched) {
-  opacity: 0.55;
-  filter: grayscale(35%);
-  transition: opacity 0.25s ease;
+  opacity: 0.65;
+  transition: opacity 0.2s ease;
 }
 .react-flow.domain-active:not(.has-selection):not(.has-impact) .react-flow__edge:not(.domain-edge) {
   opacity: 0.08;
-  transition: opacity 0.25s ease;
+  transition: opacity 0.2s ease;
 }
-.react-flow.domain-active.domain-isolated:not(.has-impact) .react-flow__node:not(.domain-matched):not(.active) {
+/* 도메인 컴팩트 임시 뷰(.domain-compact):
+   1) 재배치된 도메인/허브 노드와 배경의 타 도메인 노드가 겹치지 않도록 비매칭 배경 요소를(:active 포커스 여부와 무관하게) 완전히 숨깁니다.
+   2) 공통 상위 허브에서 30개 노드로 뻗는 팬아웃 간선(.domain-edge:not(.domain-internal-edge))은 은은한 반투명(0.22)으로 낮추고,
+      A1 -> A15 같은 도메인 내부 연관 간선(.domain-internal-edge)은 선명하게(1.0, 2.5px) 강조합니다. */
+.react-flow.domain-active.domain-compact:not(.has-impact) .react-flow__node:not(.domain-matched):not(.domain-hub) {
   opacity: 0 !important;
   pointer-events: none !important;
 }
-.react-flow.domain-active.domain-isolated:not(.has-impact) .react-flow__edge:not(.domain-internal-edge):not(.active) {
+.react-flow.domain-active.domain-compact:not(.has-impact) .react-flow__edge:not(.domain-edge) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.react-flow.domain-active.domain-compact:not(.domain-isolated):not(.has-selection):not(.has-impact) .react-flow__edge.domain-edge:not(.domain-internal-edge):not(.active) {
+  opacity: 0.22;
+}
+.react-flow.domain-active.domain-compact:not(.has-impact) .react-flow__edge.domain-internal-edge:not(.de-emphasized):not(.edge-contains) {
+  opacity: 1;
+}
+.react-flow.domain-active.domain-compact:not(.has-impact) .react-flow__edge.domain-internal-edge:not(.active):not(.de-emphasized):not(.edge-contains) path.react-flow__edge-path {
+  stroke-width: 2.5px !important;
+}
+/* 완전 격리 모드(.domain-isolated):
+   노드 선택/호버(.active)로 인해 배치에서 제외된 외부 허브(.domain-hub)나 외부 간선이 다시 나타나
+   컴팩트 재배치된 도메인 노드를 덮어버리는 현상을 원천 차단합니다. */
+.react-flow.domain-active.domain-isolated:not(.has-impact) .react-flow__node:not(.domain-matched) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.react-flow.domain-active.domain-isolated:not(.has-impact) .react-flow__edge:not(.domain-internal-edge) {
   opacity: 0 !important;
   pointer-events: none !important;
 }
@@ -1969,15 +2000,13 @@ select option {
    Edge Label Dimming & Hide Unconnected Edges on Focus (항목 H)
    ============================================ */
 .floating-edge-label {
-  transition: opacity 0.25s ease, filter 0.25s ease;
+  transition: opacity 0.2s ease;
 }
 .has-selection .floating-edge-label.is-de-emphasized {
   opacity: 0.1;
-  filter: grayscale(80%);
 }
 .has-impact .floating-edge-label:not(.is-impact-edge):not(.is-active) {
   opacity: 0.15;
-  filter: grayscale(100%);
 }
 .react-flow.has-impact.is-isolated .floating-edge-label:not(.is-impact-edge):not(.is-active) {
   opacity: 0 !important;
@@ -1985,9 +2014,18 @@ select option {
 }
 .react-flow.domain-active:not(.has-selection):not(.has-impact) .floating-edge-label:not(.is-domain-edge) {
   opacity: 0.08;
-  filter: grayscale(80%);
 }
-.react-flow.domain-active.domain-isolated:not(.has-impact) .floating-edge-label:not(.is-domain-internal-edge):not(.is-active) {
+.react-flow.domain-active.domain-compact:not(.has-impact) .floating-edge-label:not(.is-domain-edge) {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+.react-flow.domain-active.domain-compact:not(.domain-isolated):not(.has-selection):not(.has-impact) .floating-edge-label.is-domain-edge:not(.is-domain-internal-edge):not(.is-active) {
+  opacity: 0.25;
+}
+.react-flow.domain-active.domain-compact:not(.has-impact) .floating-edge-label.is-domain-internal-edge:not(.is-de-emphasized) {
+  opacity: 1;
+}
+.react-flow.domain-active.domain-isolated:not(.has-impact) .floating-edge-label:not(.is-domain-internal-edge) {
   opacity: 0 !important;
   pointer-events: none !important;
 }

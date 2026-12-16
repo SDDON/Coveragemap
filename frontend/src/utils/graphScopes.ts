@@ -33,15 +33,34 @@ export function computeAffectedScope(
   edges: CoverageEdge[],
   focusedNodeId?: string | null
 ) {
-  const allModifiedIds = nodes
-    .filter(n => {
-      const v = n.data?.properties?.is_modified ?? n.data?.is_modified;
-      return v === true || v === 'true';
-    })
-    .map(n => n.id);
+  const nodeById = new Map<string, CoverageNode>();
+  const allModifiedIds: string[] = [];
+  for (const n of nodes) {
+    nodeById.set(n.id, n);
+    const v = n.data?.properties?.is_modified ?? n.data?.is_modified;
+    if (v === true || v === 'true') {
+      allModifiedIds.push(n.id);
+    }
+  }
+  if (allModifiedIds.length === 0) {
+    return { nodeIds: new Set<string>(), edgeIds: new Set<string>(), key: `${focusedNodeId || ''}|||` };
+  }
+
   const allModifiedSet = new Set(allModifiedIds);
   const seedModifiedIds =
     focusedNodeId && allModifiedSet.has(focusedNodeId) ? [focusedNodeId] : allModifiedIds;
+
+  // 사전 인접 리스트 구축으로 O(N·E) 중첩 순회를 O(N + E)로 최적화합니다.
+  const outEdgesBySource = new Map<string, CoverageEdge[]>();
+  for (const e of edges) {
+    if (edgeTypeOf(e) === 'RETURN') continue;
+    let bucket = outEdgesBySource.get(e.source);
+    if (!bucket) {
+      bucket = [];
+      outEdgesBySource.set(e.source, bucket);
+    }
+    bucket.push(e);
+  }
 
   const nodeIds = new Set<string>();
   const edgeIds = new Set<string>();
@@ -51,8 +70,9 @@ export function computeAffectedScope(
   for (let hop = 0; hop < AFFECTED_MAX_HOPS && frontier.length > 0; hop++) {
     const next: string[] = [];
     for (const id of frontier) {
-      for (const e of edges) {
-        if (e.source !== id || edgeTypeOf(e) === 'RETURN') continue;
+      const outEdges = outEdgesBySource.get(id);
+      if (!outEdges) continue;
+      for (const e of outEdges) {
         edgeIds.add(e.id);
         if (!visited.has(e.target)) {
           visited.add(e.target);
@@ -67,9 +87,9 @@ export function computeAffectedScope(
   // D. 접힌(isCollapsed) 부모 Screen의 하위 자식이 변경/영향권에 포함된 경우에만 부모로 상향 롤업 (펼쳐진 부모 테두리 중복 오염 방지)
   const parentNodeIds = new Set<string>();
   for (const nid of [...seedModifiedIds, ...nodeIds]) {
-    const childNode = nodes.find(n => n.id === nid);
+    const childNode = nodeById.get(nid);
     if (childNode?.parentId) {
-      const parentNode = nodes.find(n => n.id === childNode.parentId);
+      const parentNode = nodeById.get(childNode.parentId);
       if (parentNode && parentNode.data?.isCollapsed && !allModifiedSet.has(parentNode.id)) {
         parentNodeIds.add(parentNode.id);
       }
@@ -117,14 +137,25 @@ export function computeRootCauseScope(
   const edgeIds = new Set<string>();
   if (!tracedRootNodeId) return { nodeIds, edgeIds, key: '' };
   const nodeById = new Map(nodes.map(n => [n.id, n]));
+  const inEdgesByTarget = new Map<string, CoverageEdge[]>();
+  for (const e of edges) {
+    if (edgeTypeOf(e) === 'RETURN') continue;
+    let bucket = inEdgesByTarget.get(e.target);
+    if (!bucket) {
+      bucket = [];
+      inEdgesByTarget.set(e.target, bucket);
+    }
+    bucket.push(e);
+  }
   nodeIds.add(tracedRootNodeId);
   const visited = new Set<string>([tracedRootNodeId]);
   let frontier = [tracedRootNodeId];
   for (let hop = 0; hop < 10 && frontier.length > 0; hop++) {
     const next: string[] = [];
     for (const currId of frontier) {
-      for (const e of edges) {
-        if (e.target !== currId || edgeTypeOf(e) === 'RETURN') continue;
+      const inEdges = inEdgesByTarget.get(currId);
+      if (!inEdges) continue;
+      for (const e of inEdges) {
         const srcNode = nodeById.get(e.source);
         const edgeSt = e.data?.test_status || 'Untested';
         const srcSt = srcNode?.data?.test_status || 'Untested';
@@ -222,23 +253,74 @@ export function computeContentFocusScope(
   const seedUnitIds = new Set<string>();
   const seedParentIds = new Set<string>();
 
-  const getParentId = (nodeId: string): string | undefined => {
-    const nodeObj = currentNodes.find(n => n.id === nodeId);
-    if (nodeObj?.parentId) return nodeObj.parentId;
-    return currentEdges.find(e => e.target === nodeId && isContainsEdge(e))?.source;
+  // 단일 O(N + E) 패스로 부모-자식 인덱스, Contains 간선 맵, 흐름(Flow) 간선 인접 리스트를 구축합니다.
+  const nodeById = new Map<string, CoverageNode>();
+  const parentByChildId = new Map<string, string>();
+  const childSetByParentId = new Map<string, Set<string>>();
+  const containsEdgeIdsByPair = new Map<string, string[]>();
+  const flowAdjByNodeId = new Map<string, CoverageEdge[]>();
+
+  const registerChild = (parentId: string, childId: string) => {
+    if (!parentByChildId.has(childId)) {
+      parentByChildId.set(childId, parentId);
+    }
+    let set = childSetByParentId.get(parentId);
+    if (!set) {
+      set = new Set<string>();
+      childSetByParentId.set(parentId, set);
+    }
+    set.add(childId);
   };
 
+  for (const n of currentNodes) {
+    nodeById.set(n.id, n);
+    if (n.parentId) {
+      registerChild(n.parentId, n.id);
+    }
+  }
+
+  for (const e of currentEdges) {
+    if (isContainsEdge(e)) {
+      registerChild(e.source, e.target);
+      const pairKey = `${e.source}->${e.target}`;
+      let list = containsEdgeIdsByPair.get(pairKey);
+      if (!list) {
+        list = [];
+        containsEdgeIdsByPair.set(pairKey, list);
+      }
+      list.push(e.id);
+    } else {
+      let sList = flowAdjByNodeId.get(e.source);
+      if (!sList) {
+        sList = [];
+        flowAdjByNodeId.set(e.source, sList);
+      }
+      sList.push(e);
+      if (e.target !== e.source) {
+        let tList = flowAdjByNodeId.get(e.target);
+        if (!tList) {
+          tList = [];
+          flowAdjByNodeId.set(e.target, tList);
+        }
+        tList.push(e);
+      }
+    }
+  }
+
+  const getParentId = (nodeId: string): string | undefined => parentByChildId.get(nodeId);
   const getDirectChildIds = (parentId: string): string[] => {
-    return currentNodes
-      .filter(c =>
-        c.parentId === parentId ||
-        currentEdges.some(e => e.source === parentId && e.target === c.id && isContainsEdge(e))
-      )
-      .map(c => c.id);
+    const s = childSetByParentId.get(parentId);
+    return s ? Array.from(s) : [];
+  };
+  const highlightContainsPair = (parentId: string, childId: string) => {
+    const ids = containsEdgeIdsByPair.get(`${parentId}->${childId}`);
+    if (ids) {
+      for (const cid of ids) edgeHighlights.add(cid);
+    }
   };
 
   for (const seedId of baseSeedIds) {
-    const seedNode = currentNodes.find(n => n.id === seedId);
+    const seedNode = nodeById.get(seedId);
     if (!seedNode) continue;
     seedUnitIds.add(seedId);
     const directChildIds = getDirectChildIds(seedId);
@@ -252,11 +334,7 @@ export function computeContentFocusScope(
     if (seedParentId) {
       seedParentIds.add(seedParentId);
       activeNodes.add(seedParentId);
-      currentEdges.forEach(ce => {
-        if (isContainsEdge(ce) && ce.source === seedParentId && ce.target === seedId) {
-          edgeHighlights.add(ce.id);
-        }
-      });
+      highlightContainsPair(seedParentId, seedId);
     }
   }
 
@@ -271,6 +349,7 @@ export function computeContentFocusScope(
   const queue: Array<{ id: string; depth: number }> = Array.from(seedUnitIds).map(id => ({ id, depth: 0 }));
   const visited = new Set<string>(seedUnitIds);
   const traversedEdges = new Set<string>(edgeHighlights);
+  let qHead = 0;
 
   const enqueueAtDepth = (nodeId: string, nextDepth: number) => {
     activeNodes.add(nodeId);
@@ -280,16 +359,15 @@ export function computeContentFocusScope(
     }
   };
 
-  while (queue.length > 0) {
-    const item = queue.shift();
+  while (qHead < queue.length) {
+    const item = queue[qHead++];
     if (!item) continue;
     const { id, depth } = item;
     if (depth >= depthLimit) continue;
 
     // Contains/Has는 부모-자식 구조 엣지이므로 BFS 흐름 탐색에서는 제외하여 역방향 incoming/outgoing 오염을 방지합니다.
-    const adjacentEdges = currentEdges.filter(
-      e => (e.source === id || e.target === id) && !isContainsEdge(e)
-    );
+    const adjacentEdges = flowAdjByNodeId.get(id);
+    if (!adjacentEdges) continue;
     for (const edge of adjacentEdges) {
       if (traversedEdges.has(edge.id)) continue;
       traversedEdges.add(edge.id);
@@ -310,11 +388,7 @@ export function computeContentFocusScope(
       const parentId = getParentId(nextNode);
       if (parentId) {
         activeNodes.add(parentId);
-        currentEdges.forEach(ce => {
-          if (isContainsEdge(ce) && ce.source === parentId && ce.target === nextNode) {
-            edgeHighlights.add(ce.id);
-          }
-        });
+        highlightContainsPair(parentId, nextNode);
         if (!seedUnitIds.has(parentId) && !seedParentIds.has(parentId) && (depth === 0 || !visited.has(parentId))) {
           if (isOutgoing) {
             outgoing.add(parentId);
@@ -325,7 +399,7 @@ export function computeContentFocusScope(
         // 다중 홉(nextDepth < depthLimit)에서 부모 컨테이너(특히 접힌 부모)를 경유하는 연쇄 탐색 지원 (단, 시드의 부모 컨테이너는 형제 오염 방지를 위해 제외)
         if (nextDepth < depthLimit && !seedParentIds.has(parentId)) {
           enqueueAtDepth(parentId, nextDepth);
-          const parentObj = currentNodes.find(n => n.id === parentId);
+          const parentObj = nodeById.get(parentId);
           if (parentObj?.data?.isCollapsed) {
             for (const siblingId of getDirectChildIds(parentId)) {
               enqueueAtDepth(siblingId, nextDepth);
@@ -336,16 +410,12 @@ export function computeContentFocusScope(
 
       // 도달한 노드가 부모 컨테이너이고 추가 홉 여유(nextDepth < depthLimit)가 있으면 직속 자식도 동일 홉으로 확장
       if (nextDepth < depthLimit) {
-        const nextNodeObj = currentNodes.find(n => n.id === nextNode);
+        const nextNodeObj = nodeById.get(nextNode);
         const childIds = getDirectChildIds(nextNode);
         if (nextNodeObj?.data?.hasChildren || childIds.length > 0) {
           for (const childId of childIds) {
             enqueueAtDepth(childId, nextDepth);
-            currentEdges.forEach(ce => {
-              if (isContainsEdge(ce) && ce.source === nextNode && ce.target === childId) {
-                edgeHighlights.add(ce.id);
-              }
-            });
+            highlightContainsPair(nextNode, childId);
           }
         }
       }
@@ -408,11 +478,17 @@ export function getRawNodeDomain(node?: CoverageNode | null): string {
   return '';
 }
 
-export function getEffectiveNodeDomain(node: CoverageNode, allNodes?: CoverageNode[]): string {
+export function getEffectiveNodeDomain(
+  node: CoverageNode,
+  allNodes?: CoverageNode[] | Map<string, CoverageNode>
+): string {
   const own = getRawNodeDomain(node);
   if (own) return own;
   if (node.parentId && allNodes) {
-    const parent = allNodes.find(p => p.id === node.parentId);
+    const parent =
+      allNodes instanceof Map
+        ? allNodes.get(node.parentId)
+        : allNodes.find(p => p.id === node.parentId);
     if (parent) return getRawNodeDomain(parent);
   }
   return '';
@@ -448,10 +524,11 @@ export function computeDomainScope(
     return { matchedNodeIds, cameraNodeIds, hubNodeIds, domainEdgeIds, domainInternalEdgeIds, key: '' };
   }
 
+  const nodeById = new Map(nodes.map(n => [n.id, n]));
   const coreMatchedIds = new Set<string>();
   for (const n of nodes) {
     if (String(n.data?.properties?.is_global ?? n.data?.is_global ?? '').toLowerCase() === 'true') continue;
-    const eff = getEffectiveNodeDomain(n, nodes);
+    const eff = getEffectiveNodeDomain(n, nodeById);
     if (selectedDomain === '__unassigned__') {
       if (!eff) coreMatchedIds.add(n.id);
     } else if (eff === selectedDomain) {
@@ -459,7 +536,6 @@ export function computeDomainScope(
     }
   }
 
-  const nodeById = new Map(nodes.map(n => [n.id, n]));
   coreMatchedIds.forEach(id => matchedNodeIds.add(id));
 
   // 자식 노드가 매칭된 경우 소속 부모 컨테이너도 가시성 유지(matchedNodeIds)에 포함하되,
@@ -519,7 +595,7 @@ export function computeDomainScope(
 export function matchesNodeSearchQuery(
   n: CoverageNode,
   rawQuery: string,
-  allNodes: CoverageNode[]
+  allNodes: CoverageNode[] | Map<string, CoverageNode>
 ): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;

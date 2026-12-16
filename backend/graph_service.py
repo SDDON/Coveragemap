@@ -256,57 +256,59 @@ def fetch_graph_from_neo4j(session) -> nx.MultiDiGraph:
     ORDER BY n.name, elementId(n)
     """
     result = session.run(query)
-    
+
     G = nx.MultiDiGraph()
+    # 허브 노드가 수십~수백 개의 간선에 연결되어 있을 때 동일 노드의 dict 변환 및 checklist JSON 역직렬화가
+    # 간선 수만큼 중복 실행되지 않도록 elementId 기준으로 정확히 1회(O(N))만 파싱합니다.
+    seen_node_ids: Set[str] = set()
+
+    def _register_node_once(neo_node) -> str:
+        node_id = str(neo_node.element_id)
+        if node_id in seen_node_ids:
+            return node_id
+        seen_node_ids.add(node_id)
+
+        node_labels = list(neo_node.labels)
+        label = node_labels[0] if node_labels else "Node"
+
+        # Extract basic properties, handle aliases safely
+        name_val = neo_node.get("name")
+        name = str(name_val) if name_val is not None else node_id
+        aliases = _normalize_aliases(neo_node.get("aliases"))
+
+        node_raw = dict(neo_node)
+        node_props = sanitize_node_properties(deserialize_props_from_neo4j(node_raw))
+        for key in ["category", "type"]:
+            if key in node_props:
+                node_props[key] = _normalize_string(node_props[key])
+        test_status = node_raw.get("test_status", "Untested")
+        is_manual_override = node_raw.get("is_manual_override")
+        override_reason = node_raw.get("override_reason")
+
+        G.add_node(
+            node_id,
+            label=label,
+            name=name,
+            aliases=aliases,
+            properties=node_props,
+            test_status=test_status,
+            is_manual_override=is_manual_override,
+            override_reason=override_reason,
+            semantic_id=node_raw.get("id"),
+        )
+        return node_id
+
     for record in result:
         n = record["n"]
-        if n:
-            n_id = str(n.element_id)
-            n_labels = list(n.labels)
-            label = n_labels[0] if n_labels else "Node"
-            
-            # Extract basic properties, handle aliases safely
-            name_val = n.get("name")
-            name = str(name_val) if name_val is not None else n_id
-            aliases = _normalize_aliases(n.get("aliases"))
-            
-            n_raw = dict(n)
-            n_props = sanitize_node_properties(deserialize_props_from_neo4j(n_raw))
-            for key in ["category", "type"]:
-                if key in n_props:
-                    n_props[key] = _normalize_string(n_props[key])
-            test_status = n_raw.get("test_status", "Untested")
-            is_manual_override = n_raw.get("is_manual_override")
-            override_reason = n_raw.get("override_reason")
-            
-            G.add_node(n_id, label=label, name=name, aliases=aliases, properties=n_props,
-                       test_status=test_status, is_manual_override=is_manual_override,
-                       override_reason=override_reason, semantic_id=n_raw.get("id"))
-        
+        n_id: Optional[str] = None
+        if n is not None:
+            n_id = _register_node_once(n)
+
         m = record["m"]
         r = record["r"]
-        if m is not None and r is not None:
-            m_id = str(m.element_id)
-            m_labels = list(m.labels)
-            m_label = m_labels[0] if m_labels else "Node"
-            
-            m_name_val = m.get("name")
-            m_name = str(m_name_val) if m_name_val is not None else m_id
-            m_aliases = _normalize_aliases(m.get("aliases"))
-            
-            m_raw = dict(m)
-            m_props = sanitize_node_properties(deserialize_props_from_neo4j(m_raw))
-            for key in ["category", "type"]:
-                if key in m_props:
-                    m_props[key] = _normalize_string(m_props[key])
-            m_test_status = m_raw.get("test_status", "Untested")
-            m_is_manual_override = m_raw.get("is_manual_override")
-            m_override_reason = m_raw.get("override_reason")
-            
-            G.add_node(m_id, label=m_label, name=m_name, aliases=m_aliases, properties=m_props,
-                       test_status=m_test_status, is_manual_override=m_is_manual_override,
-                       override_reason=m_override_reason, semantic_id=m_raw.get("id"))
-            
+        if n_id is not None and m is not None and r is not None:
+            m_id = _register_node_once(m)
+
             r_id = str(r.element_id)
             r_raw = dict(r)
             r_props = sanitize_edge_properties(r_raw)
@@ -315,9 +317,18 @@ def fetch_graph_from_neo4j(session) -> nx.MultiDiGraph:
                     r_props[key] = _normalize_string(r_props[key])
             r_test_status = r_raw.get("test_status", "Untested")
             normalized_edge_type = _normalize_string(r.type)
-            
-            G.add_edge(n_id, m_id, key=r_id, id=r_id, type=normalized_edge_type, action=r_raw.get("action"), properties=r_props, test_status=r_test_status)
-            
+
+            G.add_edge(
+                n_id,
+                m_id,
+                key=r_id,
+                id=r_id,
+                type=normalized_edge_type,
+                action=r_raw.get("action"),
+                properties=r_props,
+                test_status=r_test_status,
+            )
+
     return G
 
 def process_graph(G: nx.MultiDiGraph, filter_str: Optional[str] = None, max_depth: Optional[int] = None) -> nx.MultiDiGraph:

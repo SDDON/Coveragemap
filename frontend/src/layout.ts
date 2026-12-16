@@ -29,7 +29,7 @@ const nodeWidth = 280;
 const nodeHeight = 120;
 
 // Helper to estimate dynamic node width based on label text length
-const estimateNodeWidth = (node: CoverageNode): number => {
+export const estimateNodeWidth = (node: CoverageNode): number => {
   const name = node.data?.name || '';
   const textLen = name.length;
   // Estimate ~16px per character for Korean/English mixed text + padding
@@ -37,29 +37,20 @@ const estimateNodeWidth = (node: CoverageNode): number => {
   return Math.min(520, calculated);
 };
 
+// 자식 컴포넌트가 5개 이상인 대규모 부모 컨테이너는 2열 고정 대신 최대 6열까지 적응형 그리드로 배치하여 세로 비대화를 방지합니다.
+const getAdaptiveChildCols = (childCount: number): number => {
+  if (childCount <= 4) return 2;
+  return Math.min(6, Math.ceil(Math.sqrt(childCount * 1.25)));
+};
+
 /**
- * Dagre-based layout with parent-child (subflow) support.
- * 
- * Strategy:
- * 1. Identify parent-child relationships (nodes with parentId).
- * 2. Lay out children inside parents using a simple grid.
- * 3. Calculate parent dimensions with generous padding so children never overflow.
- * 4. Feed only root-level nodes into Dagre for global positioning.
- * 5. Apply Dagre positions to root nodes; children keep their relative positions.
+ * 부모 컨테이너 내부 자식 노드들의 상대 그리드 좌표와 부모 박스 크기(width, height)만 동기적으로 산출합니다.
+ * 루트 노드의 영속 좌표(layout_x, layout_y)가 이미 모두 존재하는 그래프 로드 시 무거운 ELK 실행을 건너뛰는 Fast-Path에서 재사용됩니다.
  */
-export const getLayoutedElements = async (nodes: CoverageNode[], edges: CoverageEdge[], direction = 'TB') => {
+export const layoutSubflowChildren = (nodes: CoverageNode[], direction = 'TB') => {
   const isHorizontal = direction === 'LR';
-  const elkGraph: ElkGraphData = {
-    id: "root",
-    layoutOptions: {
-      'elk.algorithm': 'layered',
-      'elk.direction': isHorizontal ? 'RIGHT' : 'DOWN',
-      'elk.spacing.nodeNode': '220',
-      'elk.layered.spacing.nodeNodeBetweenLayers': '260',
-    },
-    children: [],
-    edges: []
-  };
+  const targetPos = isHorizontal ? Position.Left : Position.Top;
+  const sourcePos = isHorizontal ? Position.Right : Position.Bottom;
 
   // -- Step 1: Group children by parent --
   const parentToChildren: Record<string, CoverageNode[]> = {};
@@ -73,8 +64,11 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
   // -- Step 2: Lay out children inside each parent and compute parent dimensions --
   const newNodes = nodes.map(n => ({
     ...n,
+    targetPosition: targetPos,
+    sourcePosition: sourcePos,
     style: n.style ? { ...n.style } : undefined,
   }));
+  const newNodeById = new Map<string, CoverageNode>(newNodes.map(n => [n.id, n]));
   const nodeDimensions: Record<string, { w: number; h: number }> = {};
 
   // Grid layout parameters for children inside a parent
@@ -84,14 +78,14 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
   const PAD_LEFT = 50;      // Generous side padding
   const PAD_RIGHT = 50;
   const PAD_BOTTOM = 70;    // Generous bottom padding
-  const COLS = 2;           // Number of columns in the child grid
 
   newNodes.forEach(n => {
     if (!n.parentId && parentToChildren[n.id]) {
       // This is a parent node
       const children = parentToChildren[n.id];
-      const numRows = Math.ceil(children.length / COLS);
-      const numCols = Math.min(children.length, COLS);
+      const cols = getAdaptiveChildCols(children.length);
+      const numRows = Math.ceil(children.length / cols);
+      const numCols = Math.min(children.length, cols);
       
       const nodeData = n.data as CoverageNodeData | undefined;
       const badgesCount = nodeData?.badges?.length || 0;
@@ -101,7 +95,7 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
       // Calculate dynamic row heights based on children's badges
       const rowHeights: number[] = Array(numRows).fill(180);
       children.forEach((child, i) => {
-        const row = Math.floor(i / COLS);
+        const row = Math.floor(i / cols);
         const childData = child.data as CoverageNodeData | undefined;
         const childBadgesCount = childData?.badges?.length || 0;
         const checklistCount = Array.isArray(childData?.properties?.checklist)
@@ -124,8 +118,8 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
 
       // Lay out each child in a grid
       children.forEach((child, i) => {
-        const row = Math.floor(i / COLS);
-        const col = i % COLS;
+        const row = Math.floor(i / cols);
+        const col = i % cols;
         const x = PAD_LEFT + col * (CHILD_W + CHILD_GAP_X);
         
         let y = PAD_TOP;
@@ -133,7 +127,7 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
           y += rowHeights[r] + CHILD_GAP_Y;
         }
         
-        const childNode = newNodes.find(cn => cn.id === child.id);
+        const childNode = newNodeById.get(child.id);
         if (childNode) {
           childNode.position = { x, y };
         }
@@ -170,24 +164,56 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
     }
   });
 
+  return { newNodes, nodeDimensions };
+};
+
+/**
+ * Dagre-based layout with parent-child (subflow) support.
+ * 
+ * Strategy:
+ * 1. Identify parent-child relationships (nodes with parentId).
+ * 2. Lay out children inside parents using a simple grid.
+ * 3. Calculate parent dimensions with generous padding so children never overflow.
+ * 4. Feed only root-level nodes into Dagre for global positioning.
+ * 5. Apply Dagre positions to root nodes; children keep their relative positions.
+ */
+export const getLayoutedElements = async (nodes: CoverageNode[], edges: CoverageEdge[], direction = 'TB') => {
+  const isHorizontal = direction === 'LR';
+  const elkGraph: ElkGraphData = {
+    id: "root",
+    layoutOptions: {
+      'elk.algorithm': 'layered',
+      'elk.direction': isHorizontal ? 'RIGHT' : 'DOWN',
+      'elk.spacing.nodeNode': '220',
+      'elk.layered.spacing.nodeNodeBetweenLayers': '260',
+    },
+    children: [],
+    edges: []
+  };
+
+  const { newNodes, nodeDimensions } = layoutSubflowChildren(nodes, direction);
+  const nodeById = new Map<string, CoverageNode>(nodes.map(n => [n.id, n]));
+  const registeredRootIds = new Set<string>();
+
   // -- Step 3: Register only root nodes with ELK --
   newNodes.forEach(node => {
     if (!node.parentId && !node.hidden) {
       const dims = nodeDimensions[node.id] || { w: nodeWidth, h: nodeHeight };
       elkGraph.children.push({ id: node.id, width: dims.w, height: dims.h });
+      registeredRootIds.add(node.id);
     }
   });
 
   // -- Step 4: Register edges with ELK (route through parents if needed) --
   edges.forEach(edge => {
-    const sourceNode = nodes.find(n => n.id === edge.source);
-    const targetNode = nodes.find(n => n.id === edge.target);
+    const sourceNode = nodeById.get(edge.source);
+    const targetNode = nodeById.get(edge.target);
     const effectiveSource = sourceNode?.parentId || edge.source;
     const effectiveTarget = targetNode?.parentId || edge.target;
     
     if (effectiveSource !== effectiveTarget && 
-        elkGraph.children.some(c => c.id === effectiveSource) && 
-        elkGraph.children.some(c => c.id === effectiveTarget)) {
+        registeredRootIds.has(effectiveSource) && 
+        registeredRootIds.has(effectiveTarget)) {
       elkGraph.edges.push({
         id: edge.id,
         sources: [effectiveSource],
@@ -197,20 +223,26 @@ export const getLayoutedElements = async (nodes: CoverageNode[], edges: Coverage
   });
 
   const layoutedGraph = await elk.layout(elkGraph as unknown as Parameters<typeof elk.layout>[0]);
+  const elkPosMap = new Map<string, { x: number; y: number }>();
+  layoutedGraph.children?.forEach(c => {
+    if (typeof c.x === 'number' && typeof c.y === 'number') {
+      elkPosMap.set(c.id, { x: c.x, y: c.y });
+    }
+  });
 
   // -- Step 5: Apply ELK positions to root nodes --
   const finalNodes = newNodes.map(node => {
     const newNode = { ...node };
 
     if (!newNode.parentId) {
-      const elkNode = layoutedGraph.children?.find(c => c.id === newNode.id);
+      const elkPos = elkPosMap.get(newNode.id);
       newNode.targetPosition = isHorizontal ? Position.Left : Position.Top;
       newNode.sourcePosition = isHorizontal ? Position.Right : Position.Bottom;
 
-      if (elkNode) {
+      if (elkPos) {
         newNode.position = {
-          x: elkNode.x as number,
-          y: elkNode.y as number,
+          x: elkPos.x,
+          y: elkPos.y,
         };
       }
     } else {

@@ -2,7 +2,7 @@
 
 **Document Version:** 1.0.0  
 **Target Audience:** Senior AI Coding Agents & Full-Stack QA Engineers  
-**Related Documents:** [AI_IMPLEMENTATION_SPEC.md](file:///d:/workspace/Coveragemap/AI_IMPLEMENTATION_SPEC.md), [UI_UX_DESIGN_SYSTEM.md](file:///d:/workspace/Coveragemap/UI_UX_DESIGN_SYSTEM.md), [TESTCASE_MODELING_AND_STATE_PROPAGATION.md](file:///d:/workspace/Coveragemap/docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md)
+**Related Documents:** [AI_IMPLEMENTATION_SPEC.md](../AI_IMPLEMENTATION_SPEC.md), [UI_UX_DESIGN_SYSTEM.md](../UI_UX_DESIGN_SYSTEM.md), [TESTCASE_MODELING_AND_STATE_PROPAGATION.md](./TESTCASE_MODELING_AND_STATE_PROPAGATION.md)
 
 ---
 

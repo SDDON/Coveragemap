@@ -1920,6 +1920,171 @@ test.describe('2026-10 Spec: Living TC State Engine', () => {
     await page.getByRole('button', { name: 'Globals' }).click();
     await expect(page.locator('.details-panel')).toContainText('Consec_Global_Badge');
   });
+
+  test('W. 1 Hub + 30 Domain Nodes (A1..A30) + Intra-Domain Connection (A1->A15) Dynamic Compact Temporary View & Exact Coordinate Restoration', async ({ page, request }) => {
+    // 1. Seed 1 Common Hub ('Main_Hub', domain: System), 1 Unrelated Economy node ('Other_Shop', domain: Economy),
+    //    and 30 Battle domain nodes ('A1'..'A30') scattered across a huge 12,000px horizontal strip,
+    //    plus an intra-domain connection A1 -> A15 to verify topology-aware adjacent mini-cluster placement.
+    const hubRes = await request.post('/api/nodes', {
+      data: {
+        label: 'Screen',
+        name: 'Main_Hub',
+        aliases: ['Hub'],
+        test_status: 'Passed',
+        properties: { domain: 'System', layout_x: 0, layout_y: 0 },
+      },
+    });
+    expect(hubRes.ok()).toBeTruthy();
+    const hubId = (await hubRes.json()) as string;
+
+    const otherRes = await request.post('/api/nodes', {
+      data: {
+        label: 'Screen',
+        name: 'Other_Shop',
+        aliases: ['Shop'],
+        test_status: 'Untested',
+        properties: { domain: 'Economy', layout_x: -900, layout_y: 400 },
+      },
+    });
+    expect(otherRes.ok()).toBeTruthy();
+    const otherId = (await otherRes.json()) as string;
+
+    const aNodeIds: string[] = [];
+    const expectedOriginalX: Record<string, number> = {};
+    const expectedOriginalY: Record<string, number> = {};
+
+    for (let i = 1; i <= 30; i++) {
+      const origX = i * 420; // 420 .. 12,600px (극단적으로 가로로 퍼진 원본 배치)
+      const origY = (i % 2) * 500 + 300;
+      const nRes = await request.post('/api/nodes', {
+        data: {
+          label: 'Feature',
+          name: `A${i}`,
+          aliases: ['BattleGroup'],
+          test_status: i === 15 ? 'Failed' : 'Untested',
+          properties: { domain: 'Battle', layout_x: origX, layout_y: origY },
+        },
+      });
+      expect(nRes.ok()).toBeTruthy();
+      const nid = (await nRes.json()) as string;
+      aNodeIds.push(nid);
+      expectedOriginalX[nid] = origX;
+      expectedOriginalY[nid] = origY;
+
+      // Connect Common Hub -> A_i (30 fan-out edges)
+      const eRes = await request.post('/api/edges', {
+        data: { source: hubId, target: nid, type: 'Transition', test_status: 'Passed', properties: {} },
+      });
+      expect(eRes.ok()).toBeTruthy();
+    }
+
+    // Intra-domain edge: A1 -> A15 (index 0 -> index 14)
+    const a1Id = aNodeIds[0];
+    const a15Id = aNodeIds[14];
+    const intraEdgeRes = await request.post('/api/edges', {
+      data: { source: a1Id, target: a15Id, type: 'Depends_On', action: 'A1_Triggers_A15', test_status: 'Passed', properties: {} },
+    });
+    expect(intraEdgeRes.ok()).toBeTruthy();
+    const intraEdgeId = (await intraEdgeRes.json()) as string;
+
+    // Reload canvas so persisted scattered positions (span > 12,000px) hydrate
+    const reloadGraph = page.waitForResponse(res => res.url().includes('/api/graph') && res.status() === 200);
+    await page.reload();
+    await reloadGraph;
+    await expect(nodeLocator(page, a1Id)).toBeVisible();
+    await expect(nodeLocator(page, a15Id)).toBeVisible();
+
+    // Helper to read React Flow canvas-space translate(x, y) from .react-flow__node transform style
+    const readCanvasTransformPos = async (nodeId: string): Promise<{ x: number; y: number }> => {
+      return await nodeLocator(page, nodeId).evaluate(el => {
+        const tf = (el as HTMLElement).style.transform || '';
+        const m = tf.match(/translate(?:3d)?\(\s*([-\d.]+)px,\s*([-\d.]+)px/);
+        if (m) return { x: Number(m[1]), y: Number(m[2]) };
+        return { x: NaN, y: NaN };
+      });
+    };
+
+    const beforeA1 = await readCanvasTransformPos(a1Id);
+    const beforeA15 = await readCanvasTransformPos(a15Id);
+    const beforeA30 = await readCanvasTransformPos(aNodeIds[29]);
+    expect(beforeA1.x).toBe(expectedOriginalX[a1Id]);
+    expect(beforeA15.x).toBe(expectedOriginalX[a15Id]);
+    expect(beforeA30.x - beforeA1.x).toBeGreaterThan(10000);
+
+    // 2. Click '전투' domain chip -> automatically activates .domain-active & .domain-compact
+    const domainBar = page.locator('.domain-filter-bar');
+    const battleChip = domainBar.locator('.domain-chip-btn', { hasText: '전투' });
+    await expect(battleChip).toBeVisible();
+    await battleChip.click();
+
+    await expect(page.locator('.react-flow')).toHaveClass(/\bdomain-active\b/);
+    await expect(page.locator('.react-flow')).toHaveClass(/\bdomain-compact\b/);
+
+    // Unrelated domain node ('Other_Shop') must be hidden so it never overlaps compact view
+    await expect(nodeLocator(page, otherId)).toHaveCSS('opacity', '0');
+
+    // 3. Verify 30 nodes dynamically wrapped into a compact multi-row layout (horizontal span < 3,000px, >= 4 distinct Y rows)
+    const compactPositions = await Promise.all(aNodeIds.map(id => readCanvasTransformPos(id)));
+    const xs = compactPositions.map(p => p.x);
+    const ys = compactPositions.map(p => p.y);
+    const compactWidthSpan = Math.max(...xs) - Math.min(...xs);
+    const distinctRows = new Set(ys.map(y => Math.round(y / 40)));
+    expect(compactWidthSpan).toBeLessThan(3000);
+    expect(distinctRows.size).toBeGreaterThanOrEqual(4);
+
+    // 4. Verify intra-domain connected pair [A1 -> A15] are placed adjacent side-by-side in Zone 1 (not separated across rows!)
+    const compactA1 = compactPositions[0];
+    const compactA15 = compactPositions[14];
+    expect(compactA15.x).toBeGreaterThan(compactA1.x);
+    expect(compactA15.x - compactA1.x).toBeLessThan(750);
+    expect(Math.abs(compactA15.y - compactA1.y)).toBeLessThan(80);
+
+    // 5. Verify visual edge hierarchy: A1->A15 (.domain-internal-edge) is vivid (opacity 1), while Hub->A* fan-out is subtle (opacity ~0.22)
+    const intraEdgeEl = page.locator(`.react-flow__edge[data-id="${intraEdgeId}"]`);
+    await expect(intraEdgeEl).toHaveClass(/\bdomain-internal-edge\b/);
+    await expect(intraEdgeEl).toHaveCSS('opacity', '1');
+
+    const fanoutEdgeEl = page.locator('.react-flow__edge.domain-edge:not(.domain-internal-edge)').first();
+    const fanoutOpacity = Number(await fanoutEdgeEl.evaluate(el => getComputedStyle(el).opacity));
+    expect(fanoutOpacity).toBeGreaterThan(0.15);
+    expect(fanoutOpacity).toBeLessThan(0.35);
+
+    // 5-B. Regression check: Toggle '격리 ON' (.domain-isolate-toggle-btn) AND select/hover A1 ->
+    //      external hub ('Main_Hub') and its fan-out edge must NEVER pop back up via .active to overlap A-domain nodes!
+    const isolateToggleBtn = domainBar.locator('.domain-isolate-toggle-btn');
+    await isolateToggleBtn.click();
+    await expect(page.locator('.react-flow')).toHaveClass(/\bdomain-isolated\b/);
+    await selectNode(page, a1Id);
+    await expect(nodeLocator(page, hubId)).toHaveCSS('opacity', '0');
+    await expect(fanoutEdgeEl).toHaveCSS('opacity', '0');
+    await isolateToggleBtn.click();
+    await expect(page.locator('.react-flow')).not.toHaveClass(/\bdomain-isolated\b/);
+    await page.locator('.react-flow__pane').click({ position: { x: 15, y: 300 } });
+
+    // 6. Toggle '[🗺️ 원본 위치]' (.domain-compact-toggle-btn) -> restores original coordinates while keeping domain filter active
+    const compactToggleBtn = domainBar.locator('.domain-compact-toggle-btn');
+    await expect(compactToggleBtn).toBeVisible();
+    await compactToggleBtn.click();
+    await expect(page.locator('.react-flow')).not.toHaveClass(/\bdomain-compact\b/);
+
+    const mapModeA15 = await readCanvasTransformPos(a15Id);
+    expect(mapModeA15.x).toBe(expectedOriginalX[a15Id]);
+    expect(mapModeA15.y).toBe(expectedOriginalY[a15Id]);
+
+    // Toggle compact back ON, then exit via '[전체 보기]' -> 100% of all 30 nodes restore exact persisted coordinates
+    await compactToggleBtn.click();
+    await expect(page.locator('.react-flow')).toHaveClass(/\bdomain-compact\b/);
+
+    await domainBar.locator('.domain-chip-all').click();
+    await expect(page.locator('.react-flow')).not.toHaveClass(/\bdomain-active\b/);
+
+    for (const checkIdx of [0, 7, 14, 21, 29]) {
+      const nid = aNodeIds[checkIdx];
+      const restored = await readCanvasTransformPos(nid);
+      expect(restored.x).toBe(expectedOriginalX[nid]);
+      expect(restored.y).toBe(expectedOriginalY[nid]);
+    }
+  });
 });
 
 

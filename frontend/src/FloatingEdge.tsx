@@ -1,22 +1,39 @@
-import { useCallback } from 'react';
+import { memo, useCallback } from 'react';
 import {
   useStore,
   getBezierPath,
   EdgeLabelRenderer,
   BaseEdge,
   type EdgeProps,
+  type InternalNode,
   type ReactFlowState,
 } from '@xyflow/react';
 
 import { getEdgeParams } from './floatingEdgeUtils';
 import type { CoverageEdge, CoverageEdgeData } from './types/graph';
 
+// 노드의 상태/배지/체크리스트가 바뀌어도 실제 기하 좌표·크기가 동일하면 간선 경로 재계산 및 리렌더를 건너뜁니다.
+function sameNodeGeometry(a?: InternalNode, b?: InternalNode): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.parentId === b.parentId &&
+    a.internals.positionAbsolute.x === b.internals.positionAbsolute.x &&
+    a.internals.positionAbsolute.y === b.internals.positionAbsolute.y &&
+    a.measured?.width === b.measured?.width &&
+    a.measured?.height === b.measured?.height &&
+    a.style?.width === b.style?.width &&
+    a.style?.height === b.style?.height
+  );
+}
+
 /**
  * 플로팅 엣지 컴포넌트.
  * 고정된 핸들 위치 대신 노드 테두리의 최적 지점에서 엣지가 시작/끝난다.
  * 양방향 엣지도 자연스럽게 분리되어 표시된다.
  */
-export default function FloatingEdge({
+function FloatingEdge({
   id,
   source,
   target,
@@ -24,12 +41,14 @@ export default function FloatingEdge({
   label,
   data,
 }: EdgeProps<CoverageEdge>) {
-  // React Flow 내부 스토어에서 소스/타겟 노드의 InternalNode 정보를 구독
+  // React Flow 내부 스토어에서 소스/타겟 노드의 기하 정보만 정밀 구독 (무관한 노드 조작 시 리렌더 차단)
   const sourceNode = useStore(
-    useCallback((s: ReactFlowState) => s.nodeLookup.get(source), [source])
+    useCallback((s: ReactFlowState) => s.nodeLookup.get(source), [source]),
+    sameNodeGeometry
   );
   const targetNode = useStore(
-    useCallback((s: ReactFlowState) => s.nodeLookup.get(target), [target])
+    useCallback((s: ReactFlowState) => s.nodeLookup.get(target), [target]),
+    sameNodeGeometry
   );
   const edgeClassName = useStore(
     useCallback((s: ReactFlowState) => s.edgeLookup.get(id)?.className || '', [id])
@@ -93,16 +112,31 @@ export default function FloatingEdge({
     labelY = u * u * sy + 2 * u * t * midY + t * t * ty;
   }
 
-  const markerId = `marker-${id}`;
-  const markerColor = edgeData?.markerColor || '#64748b';
   const edgeTypeLower = String(edgeData?.type || label || '').toLowerCase();
   const isContainsEdge = edgeTypeLower === 'contains' || edgeTypeLower === 'has';
   const isDeEmphasized = edgeClassName.includes('de-emphasized');
   const isActiveEdge = edgeClassName.includes('active');
+  const isRootCauseEdge = edgeClassName.includes('highlight-root-cause');
   const isSearchMatchEdge = edgeClassName.includes('highlight-search-match');
   const isImpactEdge = edgeClassName.includes('impact-edge');
   const isDomainEdge = edgeClassName.includes('domain-edge');
   const isDomainInternalEdge = edgeClassName.includes('domain-internal-edge');
+
+  // App.tsx에 단일 정의된 공유 SVG 마커를 참조하여 간선 300개당 300개 <defs> DOM 중복 생성을 제거합니다.
+  const markerEndUrl = isContainsEdge
+    ? (isActiveEdge ? 'url(#cm-marker-contains-active)' : undefined)
+    : isRootCauseEdge
+      ? 'url(#cm-marker-failed)'
+      : isActiveEdge
+        ? 'url(#cm-marker-active)'
+        : edgeClassName.includes('status-failed')
+          ? 'url(#cm-marker-failed)'
+          : edgeClassName.includes('status-passed')
+            ? 'url(#cm-marker-passed)'
+            : edgeClassName.includes('status-blocked')
+              ? 'url(#cm-marker-blocked)'
+              : 'url(#cm-marker-default)';
+
   const labelStateClass = [
     isDeEmphasized ? 'is-de-emphasized' : '',
     isActiveEdge ? 'is-active' : '',
@@ -117,20 +151,7 @@ export default function FloatingEdge({
 
   return (
     <>
-      <defs>
-        <marker
-          id={markerId}
-          viewBox="0 0 10 10"
-          refX="5"
-          refY="5"
-          markerWidth="6"
-          markerHeight="6"
-          orient="auto-start-reverse"
-        >
-          <path className="custom-marker-path" d="M 0 0 L 10 5 L 0 10 z" fill={markerColor} />
-        </marker>
-      </defs>
-      <BaseEdge id={id} path={edgePath} markerEnd={`url(#${markerId})`} style={style} />
+      <BaseEdge id={id} path={edgePath} markerEnd={markerEndUrl} style={style} />
       {((label && !isContainsEdge) || Boolean(edgeData?.action)) && (
         <EdgeLabelRenderer>
           <div
@@ -161,3 +182,5 @@ export default function FloatingEdge({
     </>
   );
 }
+
+export default memo(FloatingEdge);

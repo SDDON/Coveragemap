@@ -1,5 +1,5 @@
-import { memo, useState, useEffect } from 'react';
-import { Handle, Position, useInternalNode, useUpdateNodeInternals } from '@xyflow/react';
+import { memo, useState, useEffect, useCallback } from 'react';
+import { Handle, Position, useStore, useUpdateNodeInternals, type ReactFlowState } from '@xyflow/react';
 import { t } from './locales/koKR';
 import type { CoverageNode as CoverageNodeType, CoverageNodeData, BadgeData, ChecklistItem } from './types/graph';
 import { getRawNodeDomain, getDomainMeta } from './utils/graphScopes';
@@ -16,27 +16,37 @@ import { getRawNodeDomain, getDomainMeta } from './utils/graphScopes';
  */
 function CoverageNode({ id, data }: { id: string; data: CoverageNodeData; selected?: boolean }) {
   const [selectedBadgeId, setSelectedBadgeId] = useState<string | null>(null);
-  const internalNode = useInternalNode(id);
   const updateNodeInternals = useUpdateNodeInternals();
-  const hasMeasured = Boolean(internalNode?.measured?.width && internalNode?.measured?.height);
-  const hasHandleBounds = Boolean(internalNode?.internals?.handleBounds);
+  // useInternalNode(id) 전체 객체 구독 대신 원시 boolean만 구독하여 드래그/패닝 프레임마다 노드가 리렌더되는 것을 원천 차단합니다.
+  const needsHandleBoundsRepair = useStore(
+    useCallback((s: ReactFlowState) => {
+      const internalNode = s.nodeLookup.get(id);
+      return Boolean(
+        internalNode?.measured?.width &&
+        internalNode?.measured?.height &&
+        !internalNode?.internals?.handleBounds
+      );
+    }, [id])
+  );
 
   // React Flow 내부에서 userNode.measured 커밋 전후로 setNodes가 겹치면 handleBounds만 undefined로 유실되는 경합을 자가 복구합니다.
   useEffect(() => {
-    if (hasMeasured && !hasHandleBounds) {
+    if (needsHandleBoundsRepair) {
       updateNodeInternals(id);
     }
-  }, [id, hasMeasured, hasHandleBounds, updateNodeInternals]);
+  }, [id, needsHandleBoundsRepair, updateNodeInternals]);
 
+  const hasBadges = Boolean(data.badges && data.badges.length > 0);
   useEffect(() => {
+    if (!hasBadges) return;
     const handleSelection = (e: Event) => {
       const customEvent = e as CustomEvent;
       const nextId = typeof customEvent.detail === 'string' && customEvent.detail ? customEvent.detail : null;
-      setSelectedBadgeId(nextId);
+      setSelectedBadgeId(prev => (prev === nextId ? prev : nextId));
     };
     window.addEventListener('selectBadgeNode', handleSelection);
     return () => window.removeEventListener('selectBadgeNode', handleSelection);
-  }, []);
+  }, [hasBadges]);
 
   const isParent = data.hasChildren;
   const wrapperStyle = {

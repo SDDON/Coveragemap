@@ -4,7 +4,7 @@
 This project is a 'Living Document Platform' aimed at visualizing the non-linear structure of mobile game QA processes. It replaces traditional linear spreadsheets with an interactive graph-based testing coverage tool (CoverageMap).
 
 > ⚠️ **MANDATORY SPECIFICATION FOR ALL AI AGENTS (Gemini 4, Claude Opus, GPT-5):**  
-> Before modifying or adding any feature, you MUST read and strictly adhere to **[AI_IMPLEMENTATION_SPEC.md](file:///e:/Workspace/coveragemap/AI_IMPLEMENTATION_SPEC.md)**. That document is the single immutable source of truth (SSOT) for domain logic, state machines, Z-Index tokens, and verification policies.
+> Before modifying or adding any feature, you MUST read and strictly adhere to **[AI_IMPLEMENTATION_SPEC.md](./AI_IMPLEMENTATION_SPEC.md)**. That document is the single immutable source of truth (SSOT) for domain logic, state machines, Z-Index tokens, and verification policies.
 
 ## Tech Stack
 - **Data Layer:** Neo4j (Graph Database). Supports both Docker (WSL) and native Windows binary environments.

@@ -191,6 +191,10 @@ test.describe('Badge Usability UI/UX Verification', () => {
     expect(verifyMergedGraph.nodes.length).toBe(40);
     expect(verifyMergedGraph.edges.length).toBe(300);
 
+    // Trigger reset-seed so the 40-node Star Rail graph is deterministically auto-backed up even on a fresh worktree/clone
+    const resetAfterMerge = await request.post('/api/dev/reset-seed', { timeout: 30000 });
+    expect(resetAfterMerge.ok()).toBeTruthy();
+
     // Verify the latest auto-backup of the 40-node graph preserved semantic node IDs
     const presetsList = await (await request.get('/api/presets')).json();
     const latestBackup = presetsList.find((p: any) => p.id.startsWith('_autobackup_') && p.node_count === 40);

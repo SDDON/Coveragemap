@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction, MutableRefObject } from 'react';
 import type { ReactFlowInstance } from '@xyflow/react';
 import type { CoverageNode, CoverageEdge, ApiNode, ApiEdge, CoverageNodeData } from '../types/graph';
 import type { EditFormData } from '../types/ui';
-import { getLayoutedElements } from '../layout';
+import { getLayoutedElements, layoutSubflowChildren } from '../layout';
 import { calculateEdgeBundling } from '../utils/edgeBundling';
 import { FILTERABLE_NODE_TYPES } from '../utils/constants';
 import { api } from '../api/client';
@@ -244,15 +244,33 @@ export function useGraphLayout({
           return 0;
         });
 
-        // 부모 노드의 childSummary를 초기 로드 시점에 미리 계산하여 마운트 직후 불필요한 setNodes 재호출(React Flow handleBounds 초기화 경합)을 방지합니다.
+        // 부모 노드의 childSummary를 초기 로드 시점에 단일 O(N) 패스로 미리 계산하여 마운트 직후 불필요한 setNodes 재호출을 방지합니다.
+        const childrenByParent = new Map<string, CoverageNode[]>();
+        initialNodes.forEach(c => {
+          if (c.parentId) {
+            let list = childrenByParent.get(c.parentId);
+            if (!list) {
+              list = [];
+              childrenByParent.set(c.parentId, list);
+            }
+            list.push(c);
+          }
+        });
+
         const collapsedParentIds = new Set<string>();
         initialNodes.forEach(n => {
           if (n.data?.hasChildren) {
-            const children = initialNodes.filter(c => c.parentId === n.id);
+            const children = childrenByParent.get(n.id) || [];
             const total = children.length;
-            const passed = children.filter(c => c.data?.test_status === 'Passed').length;
-            const failed = children.filter(c => c.data?.test_status === 'Failed').length;
-            const blocked = children.filter(c => c.data?.test_status === 'Blocked').length;
+            let passed = 0;
+            let failed = 0;
+            let blocked = 0;
+            for (const c of children) {
+              const st = c.data?.test_status;
+              if (st === 'Passed') passed += 1;
+              else if (st === 'Failed') failed += 1;
+              else if (st === 'Blocked') blocked += 1;
+            }
             n.data.childSummary = { total, passed, failed, blocked };
             const rawCollapsed = n.data.properties?.is_collapsed;
             if (rawCollapsed === true || rawCollapsed === 'true') {
@@ -294,11 +312,37 @@ export function useGraphLayout({
         });
 
         const initialEdges = calculateEdgeBundling(rawEdges);
+        const prevNodesMap = new Map(nodesRef.current.map(n => [n.id, n]));
 
-        const { nodes: layoutedNodes, edges: layoutedEdges } = await getLayoutedElements(
-          initialNodes,
-          initialEdges
-        );
+        // Fast-Path Hydration:
+        // 가시 루트 노드 전부가 이미 저장된 영속 좌표(layout_x, layout_y) 또는 보존 가능한 이전 화면 좌표를 가지고 있다면,
+        // 메인 스레드를 블로킹하는 ELK 전체 레이아웃을 건너뛰고 부모 내부 서브플로우 치수만 동기(<1ms)로 계산합니다.
+        const hasSavedRootCoords = (nd: CoverageNode): boolean => {
+          const rx = nd.data?.properties?.layout_x;
+          const ry = nd.data?.properties?.layout_y;
+          const nx = typeof rx === 'number' ? rx : (typeof rx === 'string' && rx.trim() !== '' ? Number(rx) : NaN);
+          const ny = typeof ry === 'number' ? ry : (typeof ry === 'string' && ry.trim() !== '' ? Number(ry) : NaN);
+          if (Number.isFinite(nx) && Number.isFinite(ny)) return true;
+          if (!shouldFitView) {
+            const prev = prevNodesMap.get(nd.id);
+            if (prev && !prev.hidden && !prev.parentId && prev.position) return true;
+          }
+          return false;
+        };
+
+        const visibleRootNodes = initialNodes.filter(n => !n.parentId && !n.hidden);
+        const canSkipElk = visibleRootNodes.length > 0 && visibleRootNodes.every(hasSavedRootCoords);
+
+        let layoutedNodes: CoverageNode[];
+        let layoutedEdges: CoverageEdge[];
+        if (canSkipElk) {
+          layoutedNodes = layoutSubflowChildren(initialNodes).newNodes;
+          layoutedEdges = initialEdges;
+        } else {
+          const elkRes = await getLayoutedElements(initialNodes, initialEdges);
+          layoutedNodes = elkRes.nodes;
+          layoutedEdges = elkRes.edges;
+        }
 
         if (controller.signal.aborted) return;
         // 루트 노드의 영속화된 수동 배치 좌표(layout_x, layout_y) 및 부모 접힘 스타일(isCollapsed) 복원
@@ -324,7 +368,6 @@ export function useGraphLayout({
         });
 
         // 백그라운드 triggerRefresh() 시에는 기존 루트 노드들의 위치를 그대로 유지하여 캔버스 점프를 방지합니다.
-        const prevNodesMap = new Map(nodesRef.current.map(n => [n.id, n]));
         let finalNodes: CoverageNode[] = hydratedLayoutNodes;
         if (!shouldFitView && prevNodesMap.size > 0) {
           const preservedPositions: Array<{ x: number; y: number }> = [];
