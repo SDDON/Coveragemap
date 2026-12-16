@@ -104,6 +104,61 @@ class NodeCloneResponse(BaseModel):
     cloned_edge_ids: List[str] = Field(default_factory=list)
     name: str
 
+# ─── Batch Graph Authoring & Status Update Models (MCP Bulk Acceleration) ──
+
+class BatchNodeItem(BaseModel):
+    ref: Optional[str] = None
+    label: str = Field("Feature", pattern=IDENTIFIER_PATTERN)
+    name: str
+    aliases: List[str] = Field(default_factory=list)
+    domain: Optional[str] = None
+    is_global: Optional[bool] = None
+    description: Optional[str] = None
+    checklist: Optional[List[Any]] = None
+    properties: Dict[str, Any] = Field(default_factory=dict)
+    test_status: TestStatus = "Untested"
+    is_manual_override: Optional[bool] = None
+    override_reason: Optional[str] = None
+    reuse_if_exists: bool = True
+
+class BatchEdgeItem(BaseModel):
+    source: str
+    target: str
+    type: str = Field("Transition", pattern=IDENTIFIER_PATTERN)
+    action: Optional[str] = None
+    properties: Dict[str, Any] = Field(default_factory=dict)
+    test_status: TestStatus = "Untested"
+    skip_if_exists: bool = True
+
+class BatchSubgraphRequest(BaseModel):
+    default_domain: Optional[str] = None
+    nodes: List[BatchNodeItem] = Field(default_factory=list)
+    edges: List[BatchEdgeItem] = Field(default_factory=list)
+
+class BatchSubgraphResponse(BaseModel):
+    nodes_created: int
+    nodes_reused: int
+    edges_created: int
+    edges_reused: int
+    node_id_map: Dict[str, str] = Field(default_factory=dict)
+    created_node_ids: List[str] = Field(default_factory=list)
+    created_edge_ids: List[str] = Field(default_factory=list)
+
+class BatchStatusUpdateItem(BaseModel):
+    target_type: Literal["node", "edge"] = "node"
+    target_id: str
+    status: TestStatus
+    is_manual_override: Optional[bool] = None
+    override_reason: Optional[str] = None
+
+class BatchStatusRequest(BaseModel):
+    updates: List[BatchStatusUpdateItem] = Field(default_factory=list)
+
+class BatchStatusResponse(BaseModel):
+    updated_nodes: int
+    updated_edges: int
+    results: List[Dict[str, Any]] = Field(default_factory=list)
+
 # ─── QA Copilot Response Models ────────────────────────────────────
 
 class RootCauseInfo(BaseModel):
@@ -116,6 +171,7 @@ class NodeStatusSummary(BaseModel):
     id: str
     name: str
     label: str
+    domain: Optional[str] = None
     test_status: TestStatus
     is_manual_override: bool = False
     override_reason: Optional[str] = None
@@ -144,5 +200,6 @@ class NextTestTarget(BaseModel):
     id: str
     name: str
     label: str
+    domain: Optional[str] = None
     incoming_requirements_met: bool
     untested_reasons: List[str]

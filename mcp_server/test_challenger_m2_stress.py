@@ -38,13 +38,17 @@ ALL_TOOLS = [
     ("list_presets", {}),
     ("load_preset", {"preset_id": "minimal_e2e", "clean": False}),
     ("save_preset", {"preset_id": "my_preset", "name": "My Preset"}),
+    ("batch_create_subgraph", {"nodes": [{"name": "A1", "label": "Screen"}]}),
+    ("batch_mark_status", {"target_ids": ["A1"], "status": "Passed"}),
 ]
 
 MUTATING_TOOLS = [
     ("create_node", {"label": "Screen", "name": "Login"}),
     ("create_edge", {"source": "n1", "target": "n2"}),
     ("create_path", {"node_ids": ["n1", "n2"]}),
+    ("batch_create_subgraph", {"nodes": [{"name": "A1", "label": "Screen"}]}),
     ("mark_status", {"target_type": "node", "target_id": "n1", "status": "Passed"}),
+    ("batch_mark_status", {"target_ids": ["A1"], "status": "Passed"}),
     ("delete_node", {"node_id": "n1"}),
     ("delete_edge", {"edge_id": "e1"}),
     ("mark_node_modified", {"node_id": "n1"}),
@@ -394,6 +398,176 @@ def test_new_copilot_tools_checklist_edge_clone_and_presets():
         assert "프리셋 저장 완료" in res_save[0].text
 
 
+def test_batch_subgraph_status_domain_filters_and_ssot_schemas():
+    """Verify connection pooling, SSOT 9-label/7-edge schemas, batch tools, name-based create_path, and domain/status filters."""
+    # 1. Persistent HTTP client pooling
+    c1 = server._get_http_client()
+    c2 = server._get_http_client()
+    assert c1 is c2 and not c1.is_closed
+    server._close_http_client()
+    c3 = server._get_http_client()
+    assert c3 is not c1 and not c3.is_closed
+
+    # 2. Official 9 node labels & 7 edge types in tool schemas (Popup included, legacy Modal excluded)
+    tools = asyncio.run(server.list_tools())
+    tool_map = {t.name: t for t in tools}
+    assert len(tool_map) == 24
+    create_node_label_desc = tool_map["create_node"].inputSchema["properties"]["label"]["description"]
+    assert "Popup" in create_node_label_desc
+    assert "Modal" not in create_node_label_desc
+    create_edge_type_desc = tool_map["create_edge"].inputSchema["properties"]["type"]["description"]
+    for et in ("Transition", "Contains", "Displays", "Depends_On", "Triggers", "Tests", "Return"):
+        assert et in create_edge_type_desc
+
+    # 3. Validation guards for new batch tools
+    err_empty_batch = asyncio.run(server.call_tool("batch_create_subgraph", {}))
+    assert "Error:" in err_empty_batch[0].text
+    err_empty_status = asyncio.run(server.call_tool("batch_mark_status", {}))
+    assert "Error:" in err_empty_status[0].text
+    err_missing_status = asyncio.run(server.call_tool("batch_mark_status", {"target_ids": ["A1"]}))
+    assert "Error:" in err_missing_status[0].text
+
+    sample_graph = {
+        "nodes": [
+            {"id": "n_hub", "label": "Screen", "name": "메인 로비", "aliases": ["Lobby"], "test_status": "Passed", "properties": {"domain": "시스템"}},
+            {"id": "n_a1", "label": "Screen", "name": "A1 전투 스테이지", "aliases": ["Stage1"], "test_status": "Passed", "properties": {"domain": "전투"}},
+            {"id": "n_a2", "label": "Popup", "name": "A2 전투 실패 팝업", "aliases": ["#Popup"], "test_status": "Failed", "properties": {"domain": "전투"}},
+            {"id": "n_s1", "label": "Screen", "name": "패키지 상점", "aliases": [], "test_status": "Untested", "properties": {"domain": "상점"}},
+        ],
+        "edges": [
+            {"id": "e_1", "source": "n_hub", "target": "n_a1", "type": "Transition", "action": "전투 입장", "test_status": "Passed", "properties": {}},
+            {"id": "e_2", "source": "n_a1", "target": "n_a2", "type": "Displays", "action": "패배 시 노출", "test_status": "Failed", "properties": {}},
+            {"id": "e_3", "source": "n_hub", "target": "n_s1", "type": "Transition", "action": "상점 탭", "test_status": "Untested", "properties": {}},
+        ],
+    }
+
+    recorded_calls = []
+
+    def fake_api(method, path, body=None):
+        recorded_calls.append((method, path, body))
+        if method == "GET" and path.startswith("/api/graph"):
+            return sample_graph
+        if method == "GET" and path.startswith("/api/nodes/"):
+            return {
+                "id": "n_a2",
+                "label": "Popup",
+                "name": "A2 전투 실패 팝업",
+                "domain": "전투",
+                "test_status": "Failed",
+                "is_global": False,
+                "aliases": ["#Popup"],
+                "checklist": [],
+                "incoming_edges": [],
+                "outgoing_edges": [],
+            }
+        if method == "GET" and path.startswith("/api/qa/status-summary"):
+            return {
+                "id": "n_a2",
+                "name": "A2 전투 실패 팝업",
+                "label": "Popup",
+                "domain": "전투",
+                "test_status": "Failed",
+                "incoming_statuses": {"Passed": 1},
+            }
+        if method == "GET" and path.startswith("/api/qa/next-targets"):
+            return [
+                {"id": "n_a1", "name": "A1 전투 스테이지", "label": "Screen", "domain": "전투", "incoming_requirements_met": True, "untested_reasons": ["진입 가능"]}
+            ]
+        if method == "GET" and path.startswith("/api/qa/audit-cross-cutting"):
+            return {
+                "aspect_queried": "다국어",
+                "total_screens_features": 2,
+                "coverage_rate": 50.0,
+                "gap_summary": "2개 중 1개 누락",
+                "missing_nodes": [{"id": "n_a2", "label": "Popup", "name": "A2 전투 실패 팝업", "domain": "전투"}],
+            }
+        if method == "POST" and path == "/api/batch/subgraph":
+            return {
+                "nodes_created": 2,
+                "nodes_reused": 1,
+                "edges_created": 2,
+                "edges_reused": 0,
+                "node_id_map": {"hub": "n_hub", "A1": "n_a1", "A2": "n_a2"},
+            }
+        if method == "POST" and path == "/api/batch/status":
+            return {
+                "updated_nodes": len(body.get("updates", [])),
+                "updated_edges": 0,
+                "results": [],
+            }
+        if method == "POST" and path == "/api/edges":
+            return "e_new"
+        return {}
+
+    with patch("server._api", side_effect=fake_api):
+        # 4. batch_create_subgraph normalizes checklist & sends default_domain
+        res_batch = asyncio.run(server.call_tool("batch_create_subgraph", {
+            "default_domain": "전투",
+            "nodes": [
+                {"ref": "hub", "name": "메인 로비", "label": "Screen"},
+                {"ref": "A1", "name": "A1 전투 스테이지", "checklist": ["배경 BGM 확인"]},
+            ],
+            "edges": [{"source": "hub", "target": "A1", "type": "Transition", "action": "전투 입장"}],
+        }))
+        assert "서브그래프 일괄 생성 완료" in res_batch[0].text
+        sent_batch_body = recorded_calls[-1][2]
+        assert sent_batch_body["default_domain"] == "전투"
+        assert sent_batch_body["nodes"][1]["checklist"][0]["text"] == "배경 BGM 확인"
+
+        # 5. batch_mark_status supports target_ids shorthand + updates list
+        res_bstatus = asyncio.run(server.call_tool("batch_mark_status", {
+            "target_ids": ["A1 전투 스테이지", "A2 전투 실패 팝업"],
+            "status": "Passed",
+            "updates": [{"target_id": "패키지 상점", "status": "Blocked", "override_reason": "점검"}],
+        }))
+        assert "일괄 상태 변경 처리 완료: 노드 3개" in res_bstatus[0].text
+
+        # 6. create_path resolves unique node names & attaches per-hop actions
+        res_path = asyncio.run(server.call_tool("create_path", {
+            "node_ids": ["메인 로비", "A1 전투 스테이지", "A2 전투 실패 팝업"],
+            "type": "Transition",
+            "actions": ["전투 입장", "패배 연출"],
+        }))
+        assert "경로 생성 완료: 메인 로비 → A1 전투 스테이지 → A2 전투 실패 팝업" in res_path[0].text
+        edge_posts = [c for c in recorded_calls if c[0] == "POST" and c[1] == "/api/edges"]
+        assert edge_posts[0][2]["source"] == "n_hub" and edge_posts[0][2]["target"] == "n_a1"
+        assert edge_posts[0][2]["action"] == "전투 입장"
+        assert edge_posts[1][2]["action"] == "패배 연출"
+
+        # 7. Domain & status visibility + filtering across query/analytics tools
+        res_list_dom = asyncio.run(server.call_tool("list_nodes", {"domain": "전투"}))
+        assert "노드 2개, 엣지 2개" in res_list_dom[0].text
+        assert "[도메인: 전투]" in res_list_dom[0].text
+        assert "(전투 입장)" in res_list_dom[0].text
+
+        res_find_dom = asyncio.run(server.call_tool("find_node", {"domain": "전투", "test_status": "Failed"}))
+        assert "검색 결과: 1개" in res_find_dom[0].text
+        assert "A2 전투 실패 팝업 [도메인: 전투]" in res_find_dom[0].text
+        assert "domain: 전투" in res_find_dom[0].text
+
+        res_details = asyncio.run(server.call_tool("get_node_details", {"query": "A2"}))
+        assert "도메인(Domain): 전투" in res_details[0].text
+
+        res_ask = asyncio.run(server.call_tool("ask_test_status", {"query": "A2"}))
+        assert "도메인: 전투" in res_ask[0].text
+
+        res_cov_all = asyncio.run(server.call_tool("get_coverage", {}))
+        assert "도메인별 노드 진행률" in res_cov_all[0].text
+        assert "전투 (2개)" in res_cov_all[0].text
+
+        res_cov_dom = asyncio.run(server.call_tool("get_coverage", {"domain": "전투"}))
+        assert "[도메인: 전투]" in res_cov_dom[0].text
+        assert "## 노드 (2개)" in res_cov_dom[0].text
+
+        res_next_dom = asyncio.run(server.call_tool("get_next_test_targets", {"domain": "전투"}))
+        assert "[도메인: 전투]" in res_next_dom[0].text
+        assert any(c[1] == "/api/qa/next-targets?domain=%EC%A0%84%ED%88%AC" for c in recorded_calls)
+
+        res_audit_dom = asyncio.run(server.call_tool("audit_cross_cutting", {"aspect": "다국어", "domain": "전투"}))
+        assert "[도메인: 전투]" in res_audit_dom[0].text
+        assert any("domain=%EC%A0%84%ED%88%AC" in c[1] for c in recorded_calls if "audit-cross-cutting" in c[1])
+
+
 if __name__ == "__main__":
     test_all_16_tools_connect_error()
     test_all_16_tools_timeout()
@@ -403,4 +577,6 @@ if __name__ == "__main__":
     test_checklist_normalization_edge_cases()
     test_invalid_tool_inputs()
     test_malformed_backend_responses()
+    test_new_copilot_tools_checklist_edge_clone_and_presets()
+    test_batch_subgraph_status_domain_filters_and_ssot_schemas()
     print("All Challenger M2 empirical stress tests passed successfully!")

@@ -2,6 +2,7 @@
 # FastAPI 백엔드(localhost:8190)를 래핑하여 AI 에이전트가 그래프를 조작할 수 있게 합니다.
 # 실행: uv run python server.py
 
+import atexit
 import os
 import json
 import sys
@@ -14,7 +15,37 @@ from mcp.types import Tool, TextContent
 BACKEND_PORT = os.getenv("BACKEND_PORT") or os.getenv("PORT") or "8190"
 BASE_URL = os.getenv("BACKEND_URL", f"http://localhost:{BACKEND_PORT}")
 
+# AI_IMPLEMENTATION_SPEC.md §3.5 단일 표준 (9종 노드 라벨 / 7종 엣지 타입)
+OFFICIAL_NODE_LABELS_DESC = (
+    "공식 9종 노드 유형 권장: Feature, Screen, Popup, Component, Content, System, Data, TestCase, Node"
+)
+OFFICIAL_EDGE_TYPES_DESC = (
+    "공식 7종 엣지 유형 권장: Transition, Contains, Displays, Depends_On, Triggers, Tests, Return"
+)
+
 server = Server("coveragemap")
+
+# 백엔드 호출 간 TCP Keep-Alive 커넥션 재사용을 위한 영속 HTTP 클라이언트
+_http_client: httpx.Client | None = None
+
+
+def _get_http_client() -> httpx.Client:
+    """재사용 가능한 httpx.Client 인스턴스를 반환합니다 (닫혔으면 재생성)."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.Client(timeout=30.0)
+    return _http_client
+
+
+def _close_http_client() -> None:
+    """프로세스 종료 시 열려 있는 HTTP 커넥션 풀을 안전하게 정리합니다."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        _http_client.close()
+    _http_client = None
+
+
+atexit.register(_close_http_client)
 
 
 def _is_error(res) -> bool:
@@ -23,37 +54,37 @@ def _is_error(res) -> bool:
 
 
 def _api(method: str, path: str, body: dict | None = None) -> dict | list | str:
-    """Helper to call the CoverageMap REST API with resilient error handling."""
+    """Helper to call the CoverageMap REST API with resilient error handling and connection pooling."""
     url = f"{BASE_URL}{path}"
     try:
-        with httpx.Client(timeout=10) as client:
-            if method == "GET":
-                r = client.get(url)
-            elif method == "POST":
-                r = client.post(url, json=body)
-            elif method == "PUT":
-                r = client.put(url, json=body)
-            elif method == "DELETE":
-                r = client.delete(url)
-            else:
-                return f"Error: Unknown HTTP method: {method}"
-            
-            if r.status_code >= 400:
-                error_detail = r.text
-                try:
-                    err_json = r.json()
-                    if isinstance(err_json, dict) and "detail" in err_json:
-                        error_detail = err_json["detail"]
-                        if isinstance(error_detail, (dict, list)):
-                            error_detail = json.dumps(error_detail, ensure_ascii=False)
-                except Exception:
-                    pass
-                return f"Error {r.status_code}: {error_detail}"
-            
+        client = _get_http_client()
+        if method == "GET":
+            r = client.get(url)
+        elif method == "POST":
+            r = client.post(url, json=body)
+        elif method == "PUT":
+            r = client.put(url, json=body)
+        elif method == "DELETE":
+            r = client.delete(url)
+        else:
+            return f"Error: Unknown HTTP method: {method}"
+        
+        if r.status_code >= 400:
+            error_detail = r.text
             try:
-                return r.json()
+                err_json = r.json()
+                if isinstance(err_json, dict) and "detail" in err_json:
+                    error_detail = err_json["detail"]
+                    if isinstance(error_detail, (dict, list)):
+                        error_detail = json.dumps(error_detail, ensure_ascii=False)
             except Exception:
-                return r.text
+                pass
+            return f"Error {r.status_code}: {error_detail}"
+        
+        try:
+            return r.json()
+        except Exception:
+            return r.text
     except httpx.ConnectError as e:
         return f"Error: Failed to connect to backend server at {BASE_URL}: {e}"
     except httpx.TimeoutException as e:
@@ -117,26 +148,39 @@ async def list_tools():
     return [
         Tool(
             name="list_nodes",
-            description="그래프의 모든 노드 목록을 조회합니다. 각 노드의 id, label, name, aliases, test_status를 반환합니다.",
+            description="그래프의 노드 및 엣지 목록을 조회합니다. 각 노드의 id, label, name, domain, aliases, test_status를 반환하며, 선택적으로 alias(filter), 도메인(domain), 라벨(label), 상태(test_status)로 필터링할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "filter": {
                         "type": "string",
-                        "description": "특정 alias로 필터링 (선택사항)"
+                        "description": "특정 alias/태그로 서브그래프 필터링 (선택사항)"
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "특정 도메인 그룹으로 필터링 (선택사항, 예: '전투', '상점')"
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": f"노드 라벨로 필터링 (선택사항, {OFFICIAL_NODE_LABELS_DESC})"
+                    },
+                    "test_status": {
+                        "type": "string",
+                        "enum": ["Untested", "Passed", "Failed", "Blocked"],
+                        "description": "테스트 상태로 필터링 (선택사항)"
                     }
                 }
             }
         ),
         Tool(
             name="create_node",
-            description="새 노드를 생성합니다. label은 노드 유형(Feature, TestCase, Screen 등), name은 구체적 이름입니다. 선택적으로 test_status, 전역 여부(is_global), 설명(description), 내부 체크리스트(checklist)를 생성 시점에 함께 지정할 수 있습니다.",
+            description="새 노드를 생성합니다. label은 공식 9종 노드 유형(Feature, Screen, Popup, Component, Content, System, Data, TestCase, Node), name은 구체적 이름입니다. 선택적으로 domain, test_status, 전역 여부(is_global), 설명(description), 내부 체크리스트(checklist)를 생성 시점에 함께 지정할 수 있습니다. (수십 개 이상의 다중 노드·엣지를 한 번에 만들 때는 batch_create_subgraph를 사용하세요.)",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "label": {
                         "type": "string",
-                        "description": "노드 유형 (예: Feature, TestCase, Screen, Component, Modal)"
+                        "description": f"노드 유형 ({OFFICIAL_NODE_LABELS_DESC})"
                     },
                     "name": {
                         "type": "string",
@@ -192,21 +236,21 @@ async def list_tools():
         ),
         Tool(
             name="create_edge",
-            description="두 노드 사이에 엣지(연결)를 생성합니다. source와 target은 노드 ID이며, 선택적으로 엣지 유형(type), 트리거 조건/액션명(action), 초기 테스트 상태(test_status)를 지정할 수 있습니다.",
+            description="두 노드 사이에 엣지(연결)를 생성합니다. source와 target에는 노드 ID(elementId) 또는 고유 노드 이름(name)을 바로 지정할 수 있으며, 선택적으로 엣지 유형(type), 트리거 조건/액션명(action), 초기 테스트 상태(test_status)를 지정할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "source": {
                         "type": "string",
-                        "description": "출발 노드의 ID"
+                        "description": "출발 노드의 ID 또는 고유 노드 이름"
                     },
                     "target": {
                         "type": "string",
-                        "description": "도착 노드의 ID"
+                        "description": "도착 노드의 ID 또는 고유 노드 이름"
                     },
                     "type": {
                         "type": "string",
-                        "description": "엣지 유형 (예: Tests, Depends_On, Transition, Return, Contains)",
+                        "description": f"엣지 유형 ({OFFICIAL_EDGE_TYPES_DESC})",
                         "default": "Transition"
                     },
                     "action": {
@@ -225,28 +269,154 @@ async def list_tools():
         ),
         Tool(
             name="create_path",
-            description="여러 노드를 순서대로 연결하는 경로를 한 번에 만듭니다. 예: A → B → C. 노드 ID 배열을 받아 순서대로 엣지를 생성합니다.",
+            description="여러 노드를 순서대로 연결하는 경로를 한 번에 만듭니다 (예: A → B → C). 노드 ID 또는 고유 노드 이름 배열을 받아 순서대로 엣지를 생성하며, 단계별 액션명(actions) 배열도 함께 지정할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "node_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "순서대로 연결할 노드 ID 배열 (최소 2개)",
+                        "description": "순서대로 연결할 노드 ID 또는 고유 노드 이름 배열 (최소 2개)",
                         "minItems": 2
                     },
                     "type": {
                         "type": "string",
-                        "description": "엣지 유형",
+                        "description": f"엣지 유형 ({OFFICIAL_EDGE_TYPES_DESC})",
                         "default": "Transition"
+                    },
+                    "actions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "각 구간 엣지에 부여할 트리거 액션명 배열 (선택사항, 길이: len(node_ids)-1)"
                     }
                 },
                 "required": ["node_ids"]
             }
         ),
         Tool(
+            name="batch_create_subgraph",
+            description="다수의 노드와 엣지를 단 1회 호출로 일괄 생성·연결합니다. 각 노드의 로컬 참조 키(ref 또는 name)를 같은 요청의 edges에서 바로 source/target으로 참조할 수 있으며, 기존 허브/전역 배지 노드도 이름으로 재사용·연결할 수 있어 도메인 단위(10~100개 노드) 그래프 구축에 최적화되어 있습니다.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "default_domain": {
+                        "type": "string",
+                        "description": "배치 내 노드들에 공통 적용할 기본 도메인 이름 (선택사항, 예: '전투', '상점')"
+                    },
+                    "nodes": {
+                        "type": "array",
+                        "description": "생성(또는 기존 이름 재사용)할 노드 목록",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": {
+                                    "type": "string",
+                                    "description": "같은 배치의 edges에서 참조할 임시 로컬 키 (생략 시 name 사용)"
+                                },
+                                "label": {
+                                    "type": "string",
+                                    "description": f"노드 유형 ({OFFICIAL_NODE_LABELS_DESC})",
+                                    "default": "Feature"
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "description": "노드 이름"
+                                },
+                                "aliases": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "별칭/태그 목록 (선택사항)"
+                                },
+                                "domain": {
+                                    "type": "string",
+                                    "description": "개별 노드의 도메인 이름 (미지정 시 default_domain 적용)"
+                                },
+                                "is_global": {
+                                    "type": "boolean",
+                                    "description": "전역 공통 배지 노드 여부 (기본값: false)"
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "노드 설명 (선택사항)"
+                                },
+                                "test_status": {
+                                    "type": "string",
+                                    "enum": ["Untested", "Passed", "Failed", "Blocked"],
+                                    "default": "Untested"
+                                },
+                                "checklist": {
+                                    "type": "array",
+                                    "description": "내부 체크리스트 항목 배열 (문자열 또는 {id, text, status} 객체)",
+                                    "items": {
+                                        "anyOf": [
+                                            {"type": "string"},
+                                            {
+                                                "type": "object",
+                                                "properties": {
+                                                    "id": {"type": "string"},
+                                                    "text": {"type": "string"},
+                                                    "status": {
+                                                        "type": "string",
+                                                        "enum": ["Untested", "Passed", "Failed", "Blocked"]
+                                                    }
+                                                },
+                                                "required": ["text"]
+                                            }
+                                        ]
+                                    }
+                                },
+                                "reuse_if_exists": {
+                                    "type": "boolean",
+                                    "description": "동일 이름의 노드가 이미 DB에 있으면 에러 대신 해당 노드를 재사용할지 여부 (기본값: true)",
+                                    "default": True
+                                }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "edges": {
+                        "type": "array",
+                        "description": "생성할 엣지 목록 (source/target에 배치 내 ref, 노드 이름, 또는 기존 elementId 지정 가능)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {
+                                    "type": "string",
+                                    "description": "출발 노드의 ref, 고유 이름, 또는 elementId"
+                                },
+                                "target": {
+                                    "type": "string",
+                                    "description": "도착 노드의 ref, 고유 이름, 또는 elementId"
+                                },
+                                "type": {
+                                    "type": "string",
+                                    "description": f"엣지 유형 ({OFFICIAL_EDGE_TYPES_DESC})",
+                                    "default": "Transition"
+                                },
+                                "action": {
+                                    "type": "string",
+                                    "description": "트리거 조건/액션명 (선택사항)"
+                                },
+                                "test_status": {
+                                    "type": "string",
+                                    "enum": ["Untested", "Passed", "Failed", "Blocked"],
+                                    "default": "Untested"
+                                },
+                                "skip_if_exists": {
+                                    "type": "boolean",
+                                    "description": "동일 (source, target, type, action) 엣지가 이미 있으면 중복 생성을 건너뛸지 여부 (기본값: true)",
+                                    "default": True
+                                }
+                            },
+                            "required": ["source", "target"]
+                        }
+                    }
+                }
+            }
+        ),
+        Tool(
             name="mark_status",
-            description="노드 또는 엣지의 테스트 상태를 변경합니다. (Passed, Failed, Blocked, Untested)",
+            description="단일 노드 또는 엣지의 테스트 상태를 변경합니다 (Passed, Failed, Blocked, Untested). 노드의 경우 target_id에 elementId 또는 고유 노드 이름을 지정할 수 있습니다. (여러 대상을 한꺼번에 변경할 때는 batch_mark_status를 사용하세요.)",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -257,7 +427,7 @@ async def list_tools():
                     },
                     "target_id": {
                         "type": "string",
-                        "description": "노드 또는 엣지의 ID"
+                        "description": "노드 ID(또는 고유 노드 이름) 또는 엣지 ID"
                     },
                     "status": {
                         "type": "string",
@@ -274,6 +444,64 @@ async def list_tools():
                     }
                 },
                 "required": ["target_type", "target_id", "status"]
+            }
+        ),
+        Tool(
+            name="batch_mark_status",
+            description="여러 노드 또는 엣지의 테스트 상태를 단 1회 호출로 일괄 변경하고 연쇄 전파(Depends_On 차단, Tests 롤업)를 수행합니다. 동일 상태로 일괄 마킹할 때는 target_ids + status를, 항목마다 다른 상태로 마킹할 때는 updates 배열을 사용하세요.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "target_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "동일 상태로 일괄 변경할 노드 ID(또는 고유 노드 이름) / 엣지 ID 목록 (선택사항)"
+                    },
+                    "target_type": {
+                        "type": "string",
+                        "enum": ["node", "edge"],
+                        "description": "target_ids 사용 시 대상 유형 (기본값: node)",
+                        "default": "node"
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["Passed", "Failed", "Blocked", "Untested"],
+                        "description": "target_ids 사용 시 일괄 적용할 테스트 상태"
+                    },
+                    "is_manual_override": {
+                        "type": "boolean",
+                        "description": "target_ids 사용 시 수동 고정 여부 (선택사항)"
+                    },
+                    "override_reason": {
+                        "type": "string",
+                        "description": "target_ids 사용 시 수동 고정 사유 (선택사항)"
+                    },
+                    "updates": {
+                        "type": "array",
+                        "description": "개별 항목마다 서로 다른 상태/유형을 지정할 때 사용하는 업데이트 배열 (선택사항)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target_type": {
+                                    "type": "string",
+                                    "enum": ["node", "edge"],
+                                    "default": "node"
+                                },
+                                "target_id": {
+                                    "type": "string",
+                                    "description": "노드 ID(또는 고유 노드 이름) 또는 엣지 ID"
+                                },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["Passed", "Failed", "Blocked", "Untested"]
+                                },
+                                "is_manual_override": {"type": "boolean"},
+                                "override_reason": {"type": "string"}
+                            },
+                            "required": ["target_id", "status"]
+                        }
+                    }
+                }
             }
         ),
         Tool(
@@ -306,7 +534,7 @@ async def list_tools():
         ),
         Tool(
             name="audit_cross_cutting",
-            description="다국어(i18n), 화면비(Aspect Ratio), 사운드 등 전체 UI(또는 특정 화면 scope_root_id 하위 범위)에 걸친 필수 횡단 관심사의 적용 여부를 감사하고 누락된 화면(Gap)을 찾습니다.",
+            description="다국어(i18n), 화면비(Aspect Ratio), 사운드 등 전체 UI(또는 특정 화면 scope_root_id / 특정 도메인 domain 범위)에 걸친 필수 횡단 관심사의 적용 여부를 감사하고 누락된 화면(Gap)을 찾습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -317,6 +545,10 @@ async def list_tools():
                     "scope_root_id": {
                         "type": "string",
                         "description": "(선택) 특정 화면(Screen/Container) 및 하위 Contains 자식 범위로 한정할 루트 노드 ID 또는 이름"
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "(선택) 특정 도메인 그룹(예: '전투', '상점') 노드로 감사 대상을 한정"
                     }
                 },
                 "required": ["aspect"]
@@ -324,21 +556,26 @@ async def list_tools():
         ),
         Tool(
             name="get_next_test_targets",
-            description="선행 의존성이 모두 Passed되어 지금 즉시 테스트를 시작할 수 있는 Untested 노드들을 추천합니다. (예: '지금 어느 테스트부터 시작하면 돼?')",
+            description="선행 의존성이 모두 Passed되어 지금 즉시 테스트를 시작할 수 있는 Untested 노드들을 추천합니다. 선택적으로 특정 도메인(domain) 내의 테스트 대상만 추천받을 수 있습니다.",
             inputSchema={
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "domain": {
+                        "type": "string",
+                        "description": "(선택) 특정 도메인 그룹으로 추천 대상 한정 (예: '전투', '상점')"
+                    }
+                }
             }
         ),
         Tool(
             name="delete_node",
-            description="노드를 삭제합니다. 연결된 엣지도 함께 삭제됩니다.",
+            description="노드를 삭제합니다. 연결된 엣지도 함께 삭제됩니다. node_id에 elementId 또는 고유 노드 이름을 지정할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "삭제할 노드의 ID"
+                        "description": "삭제할 노드의 ID 또는 고유 노드 이름"
                     }
                 },
                 "required": ["node_id"]
@@ -360,17 +597,26 @@ async def list_tools():
         ),
         Tool(
             name="find_node",
-            description="이름(name) 또는 별칭(aliases)으로 노드를 검색합니다. 라벨(label), 전역 여부(is_global) 필터링 및 프로퍼티/체크리스트 요약 포함을 지원합니다.",
+            description="이름(name), 별칭(aliases), 도메인(domain), 테스트 상태(test_status), 라벨(label), 전역 여부(is_global) 조건으로 노드를 검색합니다. name을 생략하거나 '*'로 주면 도메인/상태/라벨 조건만으로 조회할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "검색할 노드 이름 또는 별칭 (부분 일치)"
+                        "description": "검색할 노드 이름 또는 별칭 (부분 일치, 전체 조회 시 '*' 또는 생략)"
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "도메인 그룹 필터 (선택사항, 예: '전투', '성장', '상점')"
+                    },
+                    "test_status": {
+                        "type": "string",
+                        "enum": ["Untested", "Passed", "Failed", "Blocked"],
+                        "description": "테스트 상태 필터 (선택사항)"
                     },
                     "label": {
                         "type": "string",
-                        "description": "노드 라벨 필터 (선택사항, 예: Screen, Component, TestCase)"
+                        "description": f"노드 라벨 필터 (선택사항, {OFFICIAL_NODE_LABELS_DESC})"
                     },
                     "is_global": {
                         "type": "boolean",
@@ -378,16 +624,15 @@ async def list_tools():
                     },
                     "include_details": {
                         "type": "boolean",
-                        "description": "프로퍼티 및 체크리스트 요약 정보를 결과에 포함할지 여부 (기본값: true)",
+                        "description": "프로퍼티(도메인 등) 및 체크리스트 요약 정보를 결과에 포함할지 여부 (기본값: true)",
                         "default": True
                     }
-                },
-                "required": ["name"]
+                }
             }
         ),
         Tool(
             name="get_node_details",
-            description="특정 노드의 상세 메타데이터(프로퍼티, 전역 여부 is_global, 체크리스트) 및 연결된 모든 진입/진출 엣지, 부모/자식 노드를 일목요연하게 조회합니다.",
+            description="특정 노드의 상세 메타데이터(도메인, 프로퍼티, 전역 여부 is_global, 체크리스트) 및 연결된 모든 진입/진출 엣지, 부모/자식 노드를 일목요연하게 조회합니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -401,21 +646,26 @@ async def list_tools():
         ),
         Tool(
             name="get_coverage",
-            description="현재 테스트 커버리지 통계를 조회합니다. 노드/엣지별 Passed, Failed, Blocked, Untested 수를 반환합니다.",
+            description="현재 테스트 커버리지 통계를 조회합니다. 전체(및 도메인별 요약) 또는 특정 도메인(domain)의 노드/엣지 Passed, Failed, Blocked, Untested 집계를 반환합니다.",
             inputSchema={
                 "type": "object",
-                "properties": {}
+                "properties": {
+                    "domain": {
+                        "type": "string",
+                        "description": "(선택) 특정 도메인 그룹의 커버리지만 조회할 때 지정 (예: '전투', '상점')"
+                    }
+                }
             }
         ),
         Tool(
             name="mark_node_modified",
-            description="특정 기능/노드를 '스펙 변경됨(Modified)'으로 마킹하여 캔버스에서 오렌지 맥동(.node-modified-pulse) 및 하류 영향 반경(.highlight-affected)을 활성화합니다.",
+            description="특정 기능/노드를 '스펙 변경됨(Modified)'으로 마킹하여 캔버스에서 맥동(.node-modified-pulse) 및 하류 영향 반경(.highlight-affected)을 활성화합니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "스펙이 변경된 노드의 ID"
+                        "description": "스펙이 변경된 노드의 ID 또는 고유 노드 이름"
                     },
                     "note": {
                         "type": "string",
@@ -427,13 +677,13 @@ async def list_tools():
         ),
         Tool(
             name="acknowledge_node",
-            description="변경된 노드의 회귀 검증을 완료하고 '변경 확인 완료(Acknowledge)' 처리하여 오렌지 맥동 및 영향 반경 하이라이트를 해제합니다.",
+            description="변경된 노드의 회귀 검증을 완료하고 '변경 확인 완료(Acknowledge)' 처리하여 맥동 및 영향 반경 하이라이트를 해제합니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "변경 확인을 완료할 노드의 ID"
+                        "description": "변경 확인을 완료할 노드의 ID 또는 고유 노드 이름"
                     }
                 },
                 "required": ["node_id"]
@@ -441,13 +691,13 @@ async def list_tools():
         ),
         Tool(
             name="update_node",
-            description="기존 노드의 이름(name), 라벨(label), 별칭(aliases), 도메인(domain), 설명(description) 및 내부 체크리스트(전체 교체·항목 추가·개별 항목 상태 변경)를 수정합니다.",
+            description="기존 노드의 이름(name), 라벨(label), 별칭(aliases), 도메인(domain), 설명(description) 및 내부 체크리스트(전체 교체·항목 추가·개별 항목 상태 변경)를 수정합니다. node_id에 elementId 또는 고유 노드 이름을 지정할 수 있습니다.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "node_id": {
                         "type": "string",
-                        "description": "수정할 노드의 ID"
+                        "description": "수정할 노드의 ID 또는 고유 노드 이름"
                     },
                     "name": {
                         "type": "string",
@@ -455,7 +705,7 @@ async def list_tools():
                     },
                     "label": {
                         "type": "string",
-                        "description": "변경할 노드 라벨/유형 (선택사항, 예: Screen, Popup, Component)"
+                        "description": f"변경할 노드 라벨/유형 (선택사항, {OFFICIAL_NODE_LABELS_DESC})"
                     },
                     "aliases": {
                         "type": "array",
@@ -547,7 +797,7 @@ async def list_tools():
                     },
                     "type": {
                         "type": "string",
-                        "description": "변경할 엣지 유형 (예: Transition, Return, Depends_On, Tests, Contains)"
+                        "description": f"변경할 엣지 유형 ({OFFICIAL_EDGE_TYPES_DESC})"
                     },
                     "action": {
                         "type": "string",
@@ -648,27 +898,59 @@ async def call_tool(name: str, arguments: dict):
         if not isinstance(data, dict):
             return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
         
-        # Format nodes for readability
-        nodes = data.get("nodes", [])
-        edges = data.get("edges", [])
+        # Format nodes for readability (with optional domain / label / test_status filtering)
+        all_nodes = data.get("nodes", [])
+        all_edges = data.get("edges", [])
+        id_to_name = {n["id"]: n["name"] for n in all_nodes}
+
+        domain_filter = (arguments.get("domain") or "").strip().lower()
+        label_filter = (arguments.get("label") or "").strip().lower()
+        status_filter = (arguments.get("test_status") or "").strip()
+
+        if domain_filter or label_filter or status_filter:
+            nodes = []
+            for n in all_nodes:
+                props = n.get("properties") or {}
+                n_domain = str(props.get("domain") or "").strip().lower()
+                if domain_filter and n_domain != domain_filter:
+                    continue
+                if label_filter and str(n.get("label") or "").strip().lower() != label_filter:
+                    continue
+                if status_filter and str(n.get("test_status") or "Untested") != status_filter:
+                    continue
+                nodes.append(n)
+            matched_ids = {n["id"] for n in nodes}
+            edges = [
+                e for e in all_edges
+                if e.get("source") in matched_ids or e.get("target") in matched_ids
+            ]
+        else:
+            nodes = all_nodes
+            edges = all_edges
+
         lines = [f"=== 노드 {len(nodes)}개, 엣지 {len(edges)}개 ===\n"]
         
         lines.append("## 노드 목록")
         for n in nodes:
             status_icon = {"Passed": "✅", "Failed": "❌", "Blocked": "🟡", "Untested": "⬜"}.get(n.get("test_status"), "⬜")
+            props = n.get("properties") or {}
+            n_domain = str(props.get("domain") or "").strip()
+            domain_tag = f" [도메인: {n_domain}]" if n_domain else ""
+            raw_is_global = props.get("is_global", n.get("is_global", "false"))
+            global_tag = " [🌐 Global]" if str(raw_is_global).lower() == "true" else ""
             aliases_str = ", ".join(n.get("aliases", []))
-            lines.append(f"  {status_icon} [{n['label']}] {n['name']}  (id: {n['id']})")
+            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{domain_tag}{global_tag}  (id: {n['id']})")
             if aliases_str:
                 lines.append(f"      aliases: {aliases_str}")
         
         lines.append(f"\n## 엣지 목록")
-        # Build name lookup
-        id_to_name = {n["id"]: n["name"] for n in nodes}
         for e in edges:
             status_icon = {"Passed": "✅", "Failed": "❌", "Blocked": "🟡", "Untested": "⬜"}.get(e.get("test_status"), "⬜")
             src_name = id_to_name.get(e["source"], e["source"][:12])
             tgt_name = id_to_name.get(e["target"], e["target"][:12])
-            lines.append(f"  {status_icon} {src_name} ──{e['type']}──▶ {tgt_name}  (id: {e['id']})")
+            act = e.get("action") or (e.get("properties") or {}).get("action")
+            act_tag = f" ({act})" if act else ""
+            lines.append(f"  {status_icon} {src_name} ──{e['type']}{act_tag}──▶ {tgt_name}  (id: {e['id']})")
         
         return [TextContent(type="text", text="\n".join(lines))]
     
@@ -723,24 +1005,51 @@ async def call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=f"엣지 생성 완료. ID: {result}")]
     
     elif name == "create_path":
-        node_ids = arguments["node_ids"]
+        raw_node_refs = arguments["node_ids"]
         edge_type = arguments.get("type", "Transition")
+        actions = arguments.get("actions") if isinstance(arguments.get("actions"), list) else None
         
-        if len(node_ids) < 2:
+        if len(raw_node_refs) < 2:
             return [TextContent(type="text", text="Error: 최소 2개의 노드 ID가 필요합니다.")]
         
-        # Get node names for display
+        # Get node names for display & automatic unique-name resolution
         data = _api("GET", "/api/graph")
         if _is_error(data):
             return [TextContent(type="text", text=data)]
         id_to_name = {}
+        name_to_id = {}
+        lower_to_candidates: dict[str, list[dict]] = {}
         if isinstance(data, dict):
-            id_to_name = {n["id"]: n["name"] for n in data.get("nodes", [])}
+            for n in data.get("nodes", []):
+                nid = n.get("id")
+                nname = n.get("name")
+                if nid:
+                    id_to_name[nid] = nname or nid
+                if nid and isinstance(nname, str) and nname.strip():
+                    name_to_id[nname] = nid
+                    lower_to_candidates.setdefault(nname.lower(), []).append(n)
+
+        resolved_ids: list[str] = []
+        for raw_ref in raw_node_refs:
+            ref = str(raw_ref).strip()
+            if ref in id_to_name:
+                resolved_ids.append(ref)
+            elif ref in name_to_id:
+                resolved_ids.append(name_to_id[ref])
+            else:
+                cands = lower_to_candidates.get(ref.lower(), [])
+                if len(cands) == 1:
+                    resolved_ids.append(cands[0]["id"])
+                elif len(cands) > 1:
+                    cand_str = ", ".join(f"{c.get('name')} (id: {c.get('id')})" for c in cands[:5])
+                    return [TextContent(type="text", text=f"Error: '{ref}' 이름의 노드가 여러 개입니다. 정확한 노드 ID를 지정하세요: {cand_str}")]
+                else:
+                    resolved_ids.append(ref)
         
         results = []
-        for i in range(len(node_ids) - 1):
-            src = node_ids[i]
-            tgt = node_ids[i + 1]
+        for i in range(len(resolved_ids) - 1):
+            src = resolved_ids[i]
+            tgt = resolved_ids[i + 1]
             body = {
                 "source": src,
                 "target": tgt,
@@ -748,19 +1057,119 @@ async def call_tool(name: str, arguments: dict):
                 "test_status": "Untested",
                 "properties": {}
             }
+            if actions and i < len(actions) and actions[i] is not None and str(actions[i]).strip():
+                body["action"] = str(actions[i]).strip()
             edge_id = _api("POST", "/api/edges", body)
             src_name = id_to_name.get(src, src[:12])
             tgt_name = id_to_name.get(tgt, tgt[:12])
             if _is_error(edge_id):
                 results.append(f"  ❌ {src_name} ──{edge_type}──▶ {tgt_name} 실패: {edge_id}")
-                failed_display = " → ".join(id_to_name.get(nid, nid[:12]) for nid in node_ids)
+                failed_display = " → ".join(id_to_name.get(nid, nid[:12]) for nid in resolved_ids)
                 header = f"Error: 경로 생성 중 오류 발생 ({failed_display}):\n"
                 return [TextContent(type="text", text=header + "\n".join(results))]
             results.append(f"  ✅ {src_name} ──{edge_type}──▶ {tgt_name} (edge: {edge_id})")
         
-        path_display = " → ".join(id_to_name.get(nid, nid[:12]) for nid in node_ids)
+        path_display = " → ".join(id_to_name.get(nid, nid[:12]) for nid in resolved_ids)
         header = f"경로 생성 완료: {path_display}\n엣지 {len(results)}개 생성:\n"
         return [TextContent(type="text", text=header + "\n".join(results))]
+
+    elif name == "batch_create_subgraph":
+        raw_nodes = arguments.get("nodes") if isinstance(arguments.get("nodes"), list) else []
+        raw_edges = arguments.get("edges") if isinstance(arguments.get("edges"), list) else []
+        if not raw_nodes and not raw_edges:
+            return [TextContent(type="text", text="Error: 일괄 생성할 nodes 또는 edges를 최소 1개 이상 지정해야 합니다.")]
+
+        norm_nodes = []
+        for n_item in raw_nodes:
+            if not isinstance(n_item, dict) or not str(n_item.get("name") or "").strip():
+                return [TextContent(type="text", text="Error: nodes의 모든 항목은 비어 있지 않은 name을 포함해야 합니다.")]
+            entry = dict(n_item)
+            entry["label"] = str(n_item.get("label") or "Feature")
+            entry["name"] = str(n_item["name"]).strip()
+            if isinstance(n_item.get("checklist"), list):
+                entry["checklist"] = _normalize_checklist(n_item["checklist"])
+            norm_nodes.append(entry)
+
+        payload: dict = {
+            "nodes": norm_nodes,
+            "edges": raw_edges,
+        }
+        if arguments.get("default_domain") is not None and str(arguments["default_domain"]).strip():
+            payload["default_domain"] = str(arguments["default_domain"]).strip()
+
+        result = _api("POST", "/api/batch/subgraph", payload)
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+
+        lines = [
+            "🚀 서브그래프 일괄 생성 완료",
+            f"• 노드: 신규 {result.get('nodes_created', 0)}개 생성 / 기존 {result.get('nodes_reused', 0)}개 재사용",
+            f"• 엣지: 신규 {result.get('edges_created', 0)}개 생성 / 기존 {result.get('edges_reused', 0)}개 스킵",
+        ]
+        id_map = result.get("node_id_map") or {}
+        if id_map:
+            preview_items = list(id_map.items())[:15]
+            lines.append("• 참조 매핑(ref/name → ID):")
+            for k, v in preview_items:
+                lines.append(f"  - {k}: {v}")
+            if len(id_map) > 15:
+                lines.append(f"  ... 외 {len(id_map) - 15}개")
+        return [TextContent(type="text", text="\n".join(lines))]
+
+    elif name == "batch_mark_status":
+        updates_payload: list[dict] = []
+        if isinstance(arguments.get("updates"), list):
+            for u in arguments["updates"]:
+                if not isinstance(u, dict) or not u.get("target_id") or not u.get("status"):
+                    return [TextContent(type="text", text="Error: updates의 각 항목에는 target_id와 status가 필요합니다.")]
+                item: dict = {
+                    "target_type": u.get("target_type") or "node",
+                    "target_id": str(u["target_id"]),
+                    "status": u["status"],
+                }
+                if u.get("is_manual_override") is not None:
+                    item["is_manual_override"] = bool(u["is_manual_override"])
+                if u.get("override_reason") is not None:
+                    item["override_reason"] = str(u["override_reason"])
+                updates_payload.append(item)
+
+        if isinstance(arguments.get("target_ids"), list) and arguments["target_ids"]:
+            shared_status = arguments.get("status")
+            if not shared_status:
+                return [TextContent(type="text", text="Error: target_ids를 사용할 때는 일괄 적용할 status를 함께 지정해야 합니다.")]
+            shared_type = arguments.get("target_type") or "node"
+            if shared_type not in ("node", "edge"):
+                return [TextContent(type="text", text=f"Error: 지원되지 않는 target_type입니다: '{shared_type}'")]
+            for tid in arguments["target_ids"]:
+                item = {
+                    "target_type": shared_type,
+                    "target_id": str(tid),
+                    "status": shared_status,
+                }
+                if arguments.get("is_manual_override") is not None:
+                    item["is_manual_override"] = bool(arguments["is_manual_override"])
+                if arguments.get("override_reason") is not None:
+                    item["override_reason"] = str(arguments["override_reason"])
+                updates_payload.append(item)
+
+        if not updates_payload:
+            return [TextContent(type="text", text="Error: 상태를 변경할 대상(target_ids 또는 updates)을 지정하세요.")]
+
+        result = _api("POST", "/api/batch/status", {"updates": updates_payload})
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+
+        return [TextContent(
+            type="text",
+            text=(
+                f"✅ 일괄 상태 변경 처리 완료: 노드 {result.get('updated_nodes', 0)}개, "
+                f"엣지 {result.get('updated_edges', 0)}개 갱신됨"
+            ),
+        )]
     
     elif name == "mark_status":
         target_type = arguments["target_type"]
@@ -810,6 +1219,8 @@ async def call_tool(name: str, arguments: dict):
             f"🔍 [{data.get('label')}] '{data.get('name')}' 테스트 상태 브리핑",
             f"• 현재 상태: {status_str}"
         ]
+        if data.get("domain"):
+            lines.append(f"• 도메인: {data['domain']}")
         
         if data.get("is_manual_override"):
             lines.append(f"• 📌 수동 고정(Manual Override) 적용됨: \"{data.get('override_reason') or '사유 미작성'}\"")
@@ -866,17 +1277,21 @@ async def call_tool(name: str, arguments: dict):
     elif name == "audit_cross_cutting":
         aspect = arguments["aspect"]
         scope_root_id = (arguments.get("scope_root_id") or "").strip()
+        domain_filter = (arguments.get("domain") or "").strip()
         qs = f"aspect={urllib.parse.quote(str(aspect), safe='')}"
         if scope_root_id:
             qs += f"&scope_root_id={urllib.parse.quote(str(scope_root_id), safe='')}"
+        if domain_filter:
+            qs += f"&domain={urllib.parse.quote(str(domain_filter), safe='')}"
         data = _api("GET", f"/api/qa/audit-cross-cutting?{qs}")
         if _is_error(data):
             return [TextContent(type="text", text=data)]
         if not isinstance(data, dict):
             return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
             
+        domain_title = f" [도메인: {domain_filter}]" if domain_filter else ""
         lines = [
-            f"📋 횡단 관심사 전수 감사(Audit): '{data.get('aspect_queried')}'",
+            f"📋 횡단 관심사 전수 감사(Audit): '{data.get('aspect_queried')}'{domain_title}",
             f"• 대상 화면/기능: 총 {data.get('total_screens_features')}개",
             f"• 적용 커버리지: {data.get('coverage_rate')}%",
             f"• 요약: {data.get('gap_summary')}\n"
@@ -886,7 +1301,8 @@ async def call_tool(name: str, arguments: dict):
         if missing:
             lines.append("⚠️ 누락된 사각지대(Gap) 노드 목록:")
             for m in missing:
-                lines.append(f"  - [{m['label']}] {m['name']} (id: {m['id']})")
+                m_dom = f" [도메인: {m['domain']}]" if m.get("domain") else ""
+                lines.append(f"  - [{m['label']}] {m['name']}{m_dom} (id: {m['id']})")
             lines.append("\n💡 조치 권장: 위 화면들에 해당 관심사(배지/속성)를 추가 검증 항목으로 연결하세요.")
         else:
             lines.append("🎉 축하합니다! 모든 대상 노드에 완벽하게 대응되어 있습니다.")
@@ -894,7 +1310,11 @@ async def call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text="\n".join(lines))]
 
     elif name == "get_next_test_targets":
-        data = _api("GET", "/api/qa/next-targets")
+        domain_filter = (arguments.get("domain") or "").strip()
+        next_path = "/api/qa/next-targets"
+        if domain_filter:
+            next_path += f"?domain={urllib.parse.quote(str(domain_filter), safe='')}"
+        data = _api("GET", next_path)
         if _is_error(data):
             return [TextContent(type="text", text=data)]
         if not isinstance(data, list):
@@ -903,12 +1323,14 @@ async def call_tool(name: str, arguments: dict):
         ready_targets = [t for t in data if t.get("incoming_requirements_met")]
         waiting_targets = [t for t in data if not t.get("incoming_requirements_met")]
         
-        lines = ["🎯 다음 테스트 대상 추천 리포트\n"]
+        domain_title = f" [도메인: {domain_filter}]" if domain_filter else ""
+        lines = [f"🎯 다음 테스트 대상 추천 리포트{domain_title}\n"]
         lines.append(f"## 🟢 지금 즉시 테스트 가능 (Ready to Test): {len(ready_targets)}개")
         if ready_targets:
             for t in ready_targets:
                 reasons = ", ".join(t.get("untested_reasons", []))
-                lines.append(f"  • [{t['label']}] {t['name']}  ({reasons})")
+                dom_tag = f" [도메인: {t['domain']}]" if t.get("domain") else ""
+                lines.append(f"  • [{t['label']}] {t['name']}{dom_tag}  ({reasons})")
         else:
             lines.append("  (현재 선행 조건을 모두 만족한 미검증 노드가 없습니다.)")
             
@@ -916,7 +1338,8 @@ async def call_tool(name: str, arguments: dict):
             lines.append(f"\n## ⏳ 선행 조건 미충족 대기 중 (Waiting): {len(waiting_targets)}개")
             for t in waiting_targets[:5]:
                 reasons = ", ".join(t.get("untested_reasons", []))
-                lines.append(f"  • [{t['label']}] {t['name']}  [대기 사유: {reasons}]")
+                dom_tag = f" [도메인: {t['domain']}]" if t.get("domain") else ""
+                lines.append(f"  • [{t['label']}] {t['name']}{dom_tag}  [대기 사유: {reasons}]")
             if len(waiting_targets) > 5:
                 lines.append(f"  ... 외 {len(waiting_targets) - 5}개")
                 
@@ -937,8 +1360,11 @@ async def call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text=f"엣지 삭제 완료: {edge_id}")]
     
     elif name == "find_node":
-        raw_search = (arguments.get("name") or "").lower().strip()
+        raw_name_arg = arguments.get("name")
+        raw_search = (str(raw_name_arg) if raw_name_arg is not None else "*").lower().strip()
         search = "" if raw_search == "*" else raw_search
+        domain_filter = (arguments.get("domain") or "").strip().lower()
+        status_filter = (arguments.get("test_status") or "").strip()
         label_filter = (arguments.get("label") or "").strip().lower()
         is_global_filter = arguments.get("is_global")
         include_details = arguments.get("include_details", True)
@@ -957,7 +1383,12 @@ async def call_tool(name: str, arguments: dict):
                 continue
             if label_filter and str(n.get("label", "")).lower() != label_filter:
                 continue
+            if status_filter and str(n.get("test_status") or "Untested") != status_filter:
+                continue
             props = n.get("properties") or {}
+            n_domain = str(props.get("domain") or "").strip()
+            if domain_filter and n_domain.lower() != domain_filter:
+                continue
             raw_is_global = props.get("is_global", n.get("is_global", "false"))
             node_is_global = str(raw_is_global).lower() == "true"
             if is_global_filter is not None and node_is_global != bool(is_global_filter):
@@ -965,18 +1396,23 @@ async def call_tool(name: str, arguments: dict):
             matches.append(n)
 
         if not matches:
-            return [TextContent(type="text", text=f"'{arguments['name']}'와 일치하는 노드가 없습니다.")]
+            query_desc = arguments.get("name") or arguments.get("domain") or arguments.get("test_status") or "*"
+            return [TextContent(type="text", text=f"'{query_desc}' 조건과 일치하는 노드가 없습니다.")]
         
         lines = [f"검색 결과: {len(matches)}개\n"]
         for n in matches:
             status_icon = {"Passed": "✅", "Failed": "❌", "Blocked": "🟡", "Untested": "⬜"}.get(n.get("test_status"), "⬜")
             props = n.get("properties") or {}
+            n_domain = str(props.get("domain") or "").strip()
+            domain_tag = f" [도메인: {n_domain}]" if n_domain else ""
             raw_is_global = props.get("is_global", n.get("is_global", "false"))
             node_is_global = str(raw_is_global).lower() == "true"
             global_tag = " [🌐 Global]" if node_is_global else ""
-            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{global_tag}")
+            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{domain_tag}{global_tag}")
             lines.append(f"      id: {n['id']}")
             if include_details:
+                if n_domain:
+                    lines.append(f"      domain: {n_domain}")
                 lines.append(f"      is_global: {str(node_is_global).lower()}")
                 aliases = n.get("aliases") or []
                 if aliases:
@@ -1006,10 +1442,12 @@ async def call_tool(name: str, arguments: dict):
         global_str = "✅ true (전역 노드 - 연결 시 배지로 자동 흡수)" if is_global else "❌ false (일반 캔버스 노드)"
         aliases = data.get("aliases") or []
 
+        node_domain = data.get("domain") or (data.get("properties") or {}).get("domain")
         lines = [
             f"🔍 노드 상세 정보: [{data.get('label')}] {data.get('name')}",
             f"• 노드 ID: {data.get('id')}",
             f"• 라벨/유형: {data.get('label')}",
+            f"• 도메인(Domain): {node_domain or '미지정'}",
             f"• 테스트 상태: {status_icon} {data.get('test_status')}",
             f"• 전역 여부(is_global): {global_str}",
             f"• 별칭(Aliases): {json.dumps(aliases, ensure_ascii=False)}",
@@ -1071,21 +1509,46 @@ async def call_tool(name: str, arguments: dict):
         return [TextContent(type="text", text="\n".join(lines))]
     
     elif name == "get_coverage":
+        domain_filter = (arguments.get("domain") or "").strip()
+        domain_lower = domain_filter.lower()
         data = _api("GET", "/api/graph")
         if _is_error(data):
             return [TextContent(type="text", text=data)]
         if not isinstance(data, dict):
             return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
         
-        nodes = data.get("nodes", [])
-        edges = data.get("edges", [])
+        all_nodes = data.get("nodes", [])
+        all_edges = data.get("edges", [])
+
+        if domain_lower:
+            nodes = [
+                n for n in all_nodes
+                if str((n.get("properties") or {}).get("domain") or "").strip().lower() == domain_lower
+            ]
+            domain_node_ids = {n["id"] for n in nodes}
+            edges = [
+                e for e in all_edges
+                if e.get("source") in domain_node_ids or e.get("target") in domain_node_ids
+            ]
+        else:
+            nodes = all_nodes
+            edges = all_edges
         
         node_stats = {"Passed": 0, "Failed": 0, "Blocked": 0, "Untested": 0}
         edge_stats = {"Passed": 0, "Failed": 0, "Blocked": 0, "Untested": 0}
+        domain_breakdown: dict[str, dict[str, int]] = {}
         
         for n in nodes:
             s = n.get("test_status", "Untested")
             node_stats[s] = node_stats.get(s, 0) + 1
+            if not domain_lower:
+                n_dom = str((n.get("properties") or {}).get("domain") or "").strip()
+                if n_dom:
+                    bucket = domain_breakdown.setdefault(
+                        n_dom, {"total": 0, "Passed": 0, "Failed": 0, "Blocked": 0, "Untested": 0}
+                    )
+                    bucket["total"] += 1
+                    bucket[s] = bucket.get(s, 0) + 1
         for e in edges:
             s = e.get("test_status", "Untested")
             edge_stats[s] = edge_stats.get(s, 0) + 1
@@ -1095,8 +1558,9 @@ async def call_tool(name: str, arguments: dict):
         node_pct = (node_stats["Passed"] / total_nodes * 100) if total_nodes > 0 else 0
         edge_pct = (edge_stats["Passed"] / total_edges * 100) if total_edges > 0 else 0
         
+        title_suffix = f" [도메인: {domain_filter}]" if domain_filter else ""
         lines = [
-            "📊 테스트 커버리지 현황\n",
+            f"📊 테스트 커버리지 현황{title_suffix}\n",
             f"## 노드 ({total_nodes}개)",
             f"  ✅ Passed:   {node_stats['Passed']}  ({node_pct:.1f}%)",
             f"  ❌ Failed:   {node_stats['Failed']}",
@@ -1108,6 +1572,14 @@ async def call_tool(name: str, arguments: dict):
             f"  🟡 Blocked:  {edge_stats['Blocked']}",
             f"  ⬜ Untested: {edge_stats['Untested']}",
         ]
+        if domain_breakdown:
+            lines.append("\n## 🏷️ 도메인별 노드 진행률")
+            for dom_name, b in sorted(domain_breakdown.items(), key=lambda kv: (-kv[1]["total"], kv[0])):
+                dom_pct = (b["Passed"] / b["total"] * 100) if b["total"] > 0 else 0.0
+                lines.append(
+                    f"  • {dom_name} ({b['total']}개): "
+                    f"✅ {b['Passed']} ({dom_pct:.1f}%) / ❌ {b['Failed']} / 🟡 {b['Blocked']} / ⬜ {b['Untested']}"
+                )
         return [TextContent(type="text", text="\n".join(lines))]
 
     elif name == "mark_node_modified":

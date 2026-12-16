@@ -8,7 +8,8 @@ from database import get_db, close_driver
 from models import (
     GraphResponse, NodeCreate, NodeUpdate, EdgeCreate, EdgeUpdate,
     PresetCreate, PresetImportRequest, ModifiedMark, NodeCloneRequest, NodeCloneResponse,
-    NodePositionsBatchRequest
+    NodePositionsBatchRequest,
+    BatchSubgraphRequest, BatchSubgraphResponse, BatchStatusRequest, BatchStatusResponse
 )
 from graph_service import (
     fetch_graph_from_neo4j, process_graph, convert_to_response,
@@ -16,7 +17,8 @@ from graph_service import (
     create_edge, update_edge, delete_edge,
     get_impact_nodes, deserialize_props_from_neo4j,
     mark_node_modified, acknowledge_node_modification, get_node_statuses,
-    clone_node_with_children, sanitize_node_properties, save_node_positions
+    clone_node_with_children, sanitize_node_properties, save_node_positions,
+    ELEMENT_ID_PATTERN, resolve_unique_node_id, batch_create_subgraph, batch_update_statuses
 )
 from preset_service import (
     list_presets, get_preset, load_preset_to_neo4j, save_current_graph_as_preset,
@@ -207,6 +209,13 @@ def api_get_node(node_id: str, session = Depends(get_db)):
         )
         res = session.run(query, id=node_id).single()
         if not res:
+            try:
+                resolved_id = resolve_unique_node_id(session, node_id)
+            except LookupError:
+                raise HTTPException(status_code=404, detail="Node not found")
+            if resolved_id != node_id:
+                res = session.run(query, id=resolved_id).single()
+        if not res:
             raise HTTPException(status_code=404, detail="Node not found")
         data = res.data()
         raw_props = deserialize_props_from_neo4j(data.get("properties") or {})
@@ -220,18 +229,28 @@ def api_get_node(node_id: str, session = Depends(get_db)):
 @app.put("/api/nodes/{node_id}")
 def api_update_node(node_id: str, node: NodeUpdate, session = Depends(get_db)):
     try:
-        update_node(session, node_id, node)
+        target_id = node_id.strip()
+        if not ELEMENT_ID_PATTERN.match(target_id):
+            target_id = resolve_unique_node_id(session, target_id, allow_mock_passthrough=True)
+        update_node(session, target_id, node)
         bump_graph_revision()
         return {"status": "success"}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 @app.delete("/api/nodes/{node_id}")
 def api_delete_node(node_id: str, session = Depends(get_db)):
     try:
-        delete_node(session, node_id)
+        target_id = node_id.strip()
+        if not ELEMENT_ID_PATTERN.match(target_id):
+            target_id = resolve_unique_node_id(session, target_id, allow_mock_passthrough=True)
+        delete_node(session, target_id)
         bump_graph_revision()
         return {"status": "success"}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -239,7 +258,17 @@ def api_delete_node(node_id: str, session = Depends(get_db)):
 @app.post("/api/nodes/{node_id}/mark-modified")
 def api_mark_node_modified(node_id: str, body: Optional[ModifiedMark] = None, session = Depends(get_db)):
     """기획/UI 변경이 발생한 노드를 수정 상태로 표시합니다 (is_modified=true, modified_note 기록)."""
-    res = mark_node_modified(session, node_id, (body.note if body else "") or "")
+    note_val = (body.note if body else "") or ""
+    res = mark_node_modified(session, node_id, note_val)
+    if not res:
+        try:
+            resolved_id = resolve_unique_node_id(session, node_id)
+            if resolved_id != node_id:
+                res = mark_node_modified(session, resolved_id, note_val)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Node not found")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if not res:
         raise HTTPException(status_code=404, detail="Node not found")
     bump_graph_revision()
@@ -249,6 +278,15 @@ def api_mark_node_modified(node_id: str, body: Optional[ModifiedMark] = None, se
 def api_acknowledge_node(node_id: str, session = Depends(get_db)):
     """테스터가 변경 내역 확인/재검증을 마쳤음을 기록합니다 (is_modified=false)."""
     res = acknowledge_node_modification(session, node_id)
+    if not res:
+        try:
+            resolved_id = resolve_unique_node_id(session, node_id)
+            if resolved_id != node_id:
+                res = acknowledge_node_modification(session, resolved_id)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Node not found")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
     if not res:
         raise HTTPException(status_code=404, detail="Node not found")
     bump_graph_revision()
@@ -276,9 +314,53 @@ def api_node_statuses(session = Depends(get_db)):
 @app.post("/api/edges", response_model=str)
 def api_create_edge(edge: EdgeCreate, session = Depends(get_db)):
     try:
-        edge_id = create_edge(session, edge)
+        try:
+            edge_id = create_edge(session, edge)
+        except ValueError as first_err:
+            if "Source or target node not found" not in str(first_err):
+                raise
+            resolved_src = (
+                edge.source.strip()
+                if ELEMENT_ID_PATTERN.match(edge.source.strip())
+                else resolve_unique_node_id(session, edge.source)
+            )
+            resolved_tgt = (
+                edge.target.strip()
+                if ELEMENT_ID_PATTERN.match(edge.target.strip())
+                else resolve_unique_node_id(session, edge.target)
+            )
+            if resolved_src == edge.source and resolved_tgt == edge.target:
+                raise
+            resolved_edge = edge.model_copy(update={"source": resolved_src, "target": resolved_tgt})
+            edge_id = create_edge(session, resolved_edge)
         bump_graph_revision()
         return edge_id
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/batch/subgraph", response_model=BatchSubgraphResponse)
+def api_batch_create_subgraph(req: BatchSubgraphRequest, session = Depends(get_db)):
+    """여러 노드와 엣지를 단일 요청으로 일괄 생성/연결하고 리비전을 1회 갱신합니다."""
+    try:
+        res = batch_create_subgraph(session, req)
+        bump_graph_revision()
+        return res
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/batch/status", response_model=BatchStatusResponse)
+def api_batch_update_status(req: BatchStatusRequest, session = Depends(get_db)):
+    """여러 노드/엣지의 테스트 상태를 단일 요청으로 일괄 갱신하고 연쇄 전파 및 리비전 갱신을 수행합니다."""
+    try:
+        res = batch_update_statuses(session, req)
+        bump_graph_revision()
+        return res
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -385,17 +467,21 @@ def api_qa_impact_scope(q: str = Query(..., description="Changed node name or el
 def api_qa_audit_cross_cutting(
     aspect: str = Query(..., description="Cross-cutting aspect (e.g. 다국어, 화면비, 사운드, i18n)"),
     scope_root_id: Optional[str] = Query(None, description="Optional root Screen/Container node ID or name for scoped audit"),
+    domain: Optional[str] = Query(None, description="Optional domain name filter (e.g. 전투, 상점)"),
     session = Depends(get_db)
 ):
-    """화면비, 다국어, 사운드 등 필수 횡단 관심사가 전체 UI(또는 scope_root_id 하위 범위)에 누락 없이 매핑되어 있는지 감사(Audit)합니다."""
+    """화면비, 다국어, 사운드 등 필수 횡단 관심사가 전체 UI(또는 scope_root_id / domain 하위 범위)에 누락 없이 매핑되어 있는지 감사(Audit)합니다."""
     from graph_service import audit_cross_cutting
-    return audit_cross_cutting(session, aspect, scope_root_id=scope_root_id)
+    return audit_cross_cutting(session, aspect, scope_root_id=scope_root_id, domain=domain)
 
 @app.get("/api/qa/next-targets")
-def api_qa_next_targets(session = Depends(get_db)):
+def api_qa_next_targets(
+    domain: Optional[str] = Query(None, description="Optional domain name filter (e.g. 전투, 상점)"),
+    session = Depends(get_db)
+):
     """선행 조건이 모두 Passed되어 지금 즉시 검증을 시작할 수 있는 Untested 노드들을 추천합니다."""
     from graph_service import get_next_test_targets
-    return get_next_test_targets(session)
+    return get_next_test_targets(session, domain=domain)
 
 
 # ─── Dev / Testing Endpoints ────────────────────────────────────────

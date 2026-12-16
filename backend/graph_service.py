@@ -3,7 +3,8 @@ from typing import List, Optional, Any, Dict, Set
 from models import (
     NodeModel, EdgeModel, GraphResponse,
     NodeStatusSummary, RootCauseInfo, ImpactScopeResponse,
-    CrossCuttingAuditResponse, NextTestTarget, IDENTIFIER_PATTERN
+    CrossCuttingAuditResponse, NextTestTarget, IDENTIFIER_PATTERN,
+    BatchSubgraphRequest, BatchStatusRequest
 )
 
 import collections
@@ -1471,7 +1472,15 @@ def get_node_status_summary(session, query_str: str) -> Optional[NodeStatusSumma
     find_query = """
     MATCH (n)
     WHERE elementId(n) = $q OR toLower(n.name) = toLower($q) OR toLower(n.name) CONTAINS toLower($q)
+    WITH n,
+         CASE
+           WHEN elementId(n) = $q THEN 0
+           WHEN toLower(n.name) = toLower($q) THEN 1
+           ELSE 2
+         END AS match_rank
+    ORDER BY match_rank ASC, size(coalesce(n.name, '')) ASC, coalesce(n.name, '') ASC
     RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name,
+           n.domain AS domain,
            coalesce(n.test_status, 'Untested') AS test_status,
            coalesce(n.is_manual_override, false) AS is_manual_override,
            n.override_reason AS override_reason,
@@ -1508,6 +1517,7 @@ def get_node_status_summary(session, query_str: str) -> Optional[NodeStatusSumma
         id=node_id,
         name=rec["name"],
         label=rec["label"],
+        domain=rec.get("domain") if hasattr(rec, "get") else None,
         test_status=test_status,
         is_manual_override=is_override_bool,
         override_reason=rec["override_reason"],
@@ -1527,6 +1537,13 @@ def get_impact_scope(session, query_str: str) -> Optional[ImpactScopeResponse]:
     find_query = """
     MATCH (n)
     WHERE elementId(n) = $q OR toLower(n.name) = toLower($q) OR toLower(n.name) CONTAINS toLower($q)
+    WITH n,
+         CASE
+           WHEN elementId(n) = $q THEN 0
+           WHEN toLower(n.name) = toLower($q) THEN 1
+           ELSE 2
+         END AS match_rank
+    ORDER BY match_rank ASC, size(coalesce(n.name, '')) ASC, coalesce(n.name, '') ASC
     RETURN elementId(n) AS id, n.name AS name
     LIMIT 1
     """
@@ -1599,15 +1616,22 @@ def get_impact_scope(session, query_str: str) -> Optional[ImpactScopeResponse]:
     )
 
 
-def audit_cross_cutting(session, aspect: str, scope_root_id: Optional[str] = None) -> CrossCuttingAuditResponse:
+def audit_cross_cutting(
+    session,
+    aspect: str,
+    scope_root_id: Optional[str] = None,
+    domain: Optional[str] = None,
+) -> CrossCuttingAuditResponse:
     """
     다국어(i18n), 화면비(Aspect Ratio), 사운드 등 전체 UI 전반에 걸친 횡단 관심사(Cross-cutting Concerns)가
     각 Screen/Feature에 누락 없이 매핑되어 있는지 전수 감사(Audit)하여 사각지대(Gap)를 찾아냅니다.
     scope_root_id가 주어지면 해당 루트 화면/컨테이너 및 그 하위 Contains/Has 자식 노드 범위로 한정합니다.
+    domain이 주어지면 해당 도메인(properties.domain)에 속한 노드로 감사 대상을 한정합니다.
     """
     aspect_lower = aspect.lower().strip()
     i18n_synonyms = {"다국어", "localization", "i18n", "l10n"}
     aspect_keywords = (i18n_synonyms | {aspect_lower}) if aspect_lower in i18n_synonyms else {aspect_lower}
+    domain_lower = (domain or "").strip().lower()
     
     # 1. 감사의 대상이 되는 비-글로벌 노드들 (scope_root_id가 있으면 해당 루트 및 Contains/Has 자식만)
     if scope_root_id and scope_root_id.strip():
@@ -1620,16 +1644,22 @@ def audit_cross_cutting(session, aspect: str, scope_root_id: Optional[str] = Non
         UNWIND scoped_nodes AS n
         WITH DISTINCT n
         WHERE n IS NOT NULL AND coalesce(n.is_global, 'false') <> 'true'
-        RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name, n.aliases AS aliases, n.checklist AS checklist
+        RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name, n.aliases AS aliases, n.checklist AS checklist, n.domain AS domain
         """
         records = list(session.run(nodes_query, scope_root_id=scope_root_id.strip()))
     else:
         nodes_query = """
         MATCH (n)
         WHERE coalesce(n.is_global, 'false') <> 'true'
-        RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name, n.aliases AS aliases, n.checklist AS checklist
+        RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name, n.aliases AS aliases, n.checklist AS checklist, n.domain AS domain
         """
         records = list(session.run(nodes_query))
+
+    if domain_lower:
+        records = [
+            r for r in records
+            if str((r.get("domain") if hasattr(r, "get") else None) or "").strip().lower() == domain_lower
+        ]
     
     # 2. aspect 키워드와 매칭되는 글로벌 노드 ID들 조회
     global_query = """
@@ -1682,7 +1712,10 @@ def audit_cross_cutting(session, aspect: str, scope_root_id: Optional[str] = Non
         )
         is_connected_to_global = nid in connected_to_matched_globals
         
+        node_domain = r.get("domain") if hasattr(r, "get") else None
         node_info = {"id": nid, "name": nname, "label": nlabel}
+        if node_domain:
+            node_info["domain"] = node_domain
         if has_aspect_in_alias or has_aspect_in_checklist or is_connected_to_global:
             covered_nodes.append(node_info)
         else:
@@ -1709,10 +1742,11 @@ def audit_cross_cutting(session, aspect: str, scope_root_id: Optional[str] = Non
     )
 
 
-def get_next_test_targets(session) -> List[NextTestTarget]:
+def get_next_test_targets(session, domain: Optional[str] = None) -> List[NextTestTarget]:
     """
     선행 조건(Incoming Edges)이 모두 Passed되어 지금 즉시 검증을 시작할 수 있는 Untested 노드들을 찾아 추천합니다.
     Return(복귀) 엣지는 선행 조건에서 제외하며, Depends_On/Tests 엣지는 선행 노드의 test_status를 기준으로 판정합니다.
+    domain이 지정되면 해당 도메인(properties.domain) 노드로만 추천 대상을 한정합니다.
     """
     query = """
     MATCH (n)
@@ -1730,10 +1764,16 @@ def get_next_test_targets(session) -> List[NextTestTarget]:
         END,
         src_name: coalesce(src.name, elementId(src))
     } END) AS incoming_edges
-    RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name,
+    RETURN elementId(n) AS id, labels(n)[0] AS label, n.name AS name, n.domain AS domain,
            [edge IN incoming_edges WHERE edge IS NOT NULL] AS clean_edges
     """
     records = list(session.run(query))
+    domain_lower = (domain or "").strip().lower()
+    if domain_lower:
+        records = [
+            r for r in records
+            if str((r.get("domain") if hasattr(r, "get") else None) or "").strip().lower() == domain_lower
+        ]
     targets = []
     
     for r in records:
@@ -1757,6 +1797,7 @@ def get_next_test_targets(session) -> List[NextTestTarget]:
             id=r["id"],
             name=r["name"],
             label=r["label"],
+            domain=r.get("domain") if hasattr(r, "get") else None,
             incoming_requirements_met=met,
             untested_reasons=reasons
         ))
@@ -1892,6 +1933,7 @@ def get_node_full_details(session, query_str: str) -> Optional[Dict[str, Any]]:
         "id": node_id,
         "label": rec["label"] or "Node",
         "name": rec["name"] or node_id,
+        "domain": props.get("domain"),
         "aliases": [str(a) for a in (rec["aliases"] or []) if a is not None],
         "test_status": rec["test_status"] or "Untested",
         "is_global": is_global,
@@ -1907,4 +1949,330 @@ def get_node_full_details(session, query_str: str) -> Optional[Dict[str, Any]]:
         "children": children,
         "incoming_edges": incoming_edges,
         "outgoing_edges": outgoing_edges,
+    }
+
+
+# ─── Unique Node Reference Resolution & Batch Operations (MCP Bulk Workflows) ─
+
+ELEMENT_ID_PATTERN = re.compile(r"^\d+:[0-9a-fA-F-]+:\d+$")
+
+
+def resolve_unique_node_id(session, node_ref: str, allow_mock_passthrough: bool = False) -> str:
+    """
+    elementId, legacy n.id, 또는 유일한 노드 이름(대소문자 구분 우선, 이후 대소문자 무시)을 실제 Neo4j elementId로 해석합니다.
+    - 일치하는 노드가 없으면 LookupError를 발생시킵니다.
+    - 대소문자 무시 매칭에서 동명/유사 후보가 2개 이상이면 모호성 방지를 위해 ValueError로 후보 ID를 안내합니다.
+    - allow_mock_passthrough=True인 경우 단위 테스트의 비정형 Mock 세션(matches 리스트 미반환)에서는 원본 문자열을 통과시킵니다.
+    """
+    ref = (node_ref or "").strip()
+    if not ref:
+        raise ValueError("노드 식별자가 비어 있습니다.")
+
+    lookup_query = """
+    OPTIONAL MATCH (n)
+    WHERE elementId(n) = $ref OR n.id = $ref OR toLower(n.name) = toLower($ref)
+    RETURN collect(CASE WHEN n IS NULL THEN NULL ELSE {
+        id: elementId(n),
+        name: n.name,
+        label: labels(n)[0],
+        exact_id: (elementId(n) = $ref OR n.id = $ref),
+        exact_case: (n.name = $ref)
+    } END) AS matches
+    """
+    rec = session.run(lookup_query, ref=ref).single()
+    if rec is None or not hasattr(rec, "get") or not isinstance(rec.get("matches"), list):
+        if allow_mock_passthrough:
+            return ref
+        raise LookupError(f"'{ref}'에 해당하는 노드를 찾을 수 없습니다.")
+
+    matches = [m for m in rec.get("matches") if isinstance(m, dict) and m.get("id")]
+    if not matches:
+        raise LookupError(f"'{ref}'에 해당하는 노드를 찾을 수 없습니다.")
+
+    exact_ids = [m for m in matches if m.get("exact_id")]
+    if len(exact_ids) == 1:
+        return str(exact_ids[0]["id"])
+
+    exact_cases = [m for m in matches if m.get("exact_case")]
+    if len(exact_cases) == 1:
+        return str(exact_cases[0]["id"])
+
+    if len(matches) == 1:
+        return str(matches[0]["id"])
+
+    candidates = ", ".join(
+        f"[{m.get('label') or 'Node'}] {m.get('name')} (id: {m['id']})"
+        for m in matches[:5]
+    )
+    raise ValueError(
+        f"'{ref}' 이름과 일치하는 노드가 {len(matches)}개 존재하여 모호합니다. 정확한 노드 ID를 지정하세요: {candidates}"
+    )
+
+
+def _normalize_checklist_items(raw_checklist: List[Any]) -> List[Dict[str, Any]]:
+    """문자열 또는 객체 배열 형태의 체크리스트 입력을 표준 {id, text, status} 객체 배열로 정규화합니다."""
+    normalized: List[Dict[str, Any]] = []
+    used_ids: Set[str] = set()
+
+    def _unique_id(preferred: str, fallback_idx: int) -> str:
+        candidate = preferred or f"chk_{fallback_idx}"
+        seq = fallback_idx
+        while candidate in used_ids:
+            seq += 1
+            candidate = f"chk_{seq}"
+        used_ids.add(candidate)
+        return candidate
+
+    for idx, item in enumerate(raw_checklist, start=1):
+        if isinstance(item, str):
+            text_val = item.strip()
+            if text_val:
+                normalized.append({
+                    "id": _unique_id(f"chk_{idx}", idx),
+                    "text": text_val,
+                    "status": "Untested",
+                })
+        elif isinstance(item, dict):
+            text_val = str(item.get("text", "")).strip()
+            if not text_val:
+                continue
+            raw_id = str(item.get("id") or "").strip()
+            item_id = _unique_id(raw_id, idx)
+            raw_status = item.get("status")
+            if raw_status in ("Untested", "Passed", "Failed", "Blocked"):
+                status_val = raw_status
+            elif item.get("checked") is True:
+                status_val = "Passed"
+            else:
+                status_val = "Untested"
+            normalized.append({
+                **item,
+                "id": item_id,
+                "text": text_val,
+                "status": status_val,
+            })
+    return normalized
+
+
+def batch_create_subgraph(session, req: BatchSubgraphRequest) -> Dict[str, Any]:
+    """
+    여러 노드와 엣지를 한 번의 요청으로 일괄 생성/연결합니다.
+    - 각 노드의 ref(생략 시 name)를 로컬 키로 등록하여, 같은 배치 내의 edges에서 Neo4j elementId를 미리 몰라도
+      ref 또는 노드 이름으로 즉시 연결할 수 있습니다.
+    - 기존 DB에 존재하는 허브/전역 배지 노드도 이름 또는 elementId로 즉시 참조/재사용(reuse_if_exists=True)할 수 있습니다.
+    - 내부적으로 create_node / create_edge를 호출하여 Single Parent, Max Depth = 1, 순환 의존 방지,
+      Return 가중치 0, 체크리스트 합성 및 연쇄 상태 전파 불변식을 100% 동일하게 보장합니다.
+    """
+    if not req.nodes and not req.edges:
+        raise ValueError("일괄 생성할 노드(nodes) 또는 엣지(edges)를 최소 1개 이상 지정해야 합니다.")
+
+    default_domain = (req.default_domain or "").strip() or None
+
+    # 1. 기존 노드 인덱스 1회 프리패치 (O(1) 재사용 및 이름 해석)
+    existing_ids: Dict[str, str] = {}
+    existing_by_name: Dict[str, str] = {}
+    existing_by_lower: Dict[str, List[Dict[str, str]]] = collections.defaultdict(list)
+
+    existing_nodes_query = "MATCH (n) RETURN elementId(n) AS id, n.id AS legacy_id, n.name AS name, labels(n)[0] AS label"
+    for r in session.run(existing_nodes_query):
+        nid = str(r["id"])
+        existing_ids[nid] = nid
+        legacy_id = r.get("legacy_id") if hasattr(r, "get") else None
+        if legacy_id:
+            existing_ids[str(legacy_id)] = nid
+        nname = r.get("name") if hasattr(r, "get") else None
+        if isinstance(nname, str) and nname.strip():
+            existing_by_name[nname] = nid
+            existing_by_lower[nname.lower()].append({
+                "id": nid,
+                "name": nname,
+                "label": str((r.get("label") if hasattr(r, "get") else None) or "Node"),
+            })
+
+    # 2. 기존 엣지 인덱스 1회 프리패치 (skip_if_exists 중복 방지용)
+    existing_edges: Dict[tuple, str] = {}
+    if any(e.skip_if_exists for e in req.edges):
+        existing_edges_query = (
+            "MATCH (src)-[r]->(tgt) "
+            "RETURN elementId(r) AS id, elementId(src) AS src_id, elementId(tgt) AS tgt_id, "
+            "toUpper(type(r)) AS etype, coalesce(r.action, '') AS action"
+        )
+        for r in session.run(existing_edges_query):
+            key = (
+                str(r["src_id"]),
+                str(r["tgt_id"]),
+                str(r["etype"]),
+                str(r["action"] or "").strip(),
+            )
+            existing_edges[key] = str(r["id"])
+
+    node_id_map: Dict[str, str] = {}
+    created_node_ids: List[str] = []
+    created_edge_ids: List[str] = []
+    nodes_created = 0
+    nodes_reused = 0
+    edges_created = 0
+    edges_reused = 0
+
+    # 3. 노드 생성 또는 기존 노드 재사용
+    for item in req.nodes:
+        clean_name = item.name.strip()
+        if not clean_name:
+            raise ValueError("노드 이름(name)은 비어 있을 수 없습니다.")
+        ref_key = (item.ref or "").strip() or clean_name
+
+        if clean_name in existing_by_name and item.reuse_if_exists:
+            resolved_id = existing_by_name[clean_name]
+            nodes_reused += 1
+        else:
+            props = dict(item.properties or {})
+            if item.is_global is not None:
+                props["is_global"] = "true" if bool(item.is_global) else "false"
+            eff_domain = (item.domain if item.domain is not None else default_domain)
+            if eff_domain is not None and str(eff_domain).strip():
+                props["domain"] = str(eff_domain).strip()
+            if isinstance(item.checklist, list):
+                props["checklist"] = _normalize_checklist_items(item.checklist)
+
+            resolved_id = create_node(
+                session,
+                NodeCreate(
+                    label=item.label,
+                    name=clean_name,
+                    aliases=item.aliases,
+                    description=item.description,
+                    properties=props,
+                    test_status=item.test_status,
+                    is_manual_override=item.is_manual_override,
+                    override_reason=item.override_reason,
+                ),
+            )
+            nodes_created += 1
+            created_node_ids.append(resolved_id)
+            existing_ids[resolved_id] = resolved_id
+            existing_by_name[clean_name] = resolved_id
+            existing_by_lower[clean_name.lower()].append({
+                "id": resolved_id,
+                "name": clean_name,
+                "label": item.label,
+            })
+
+        node_id_map[ref_key] = resolved_id
+        node_id_map[clean_name] = resolved_id
+
+    def _resolve_batch_endpoint(raw_ref: str) -> str:
+        ref = (raw_ref or "").strip()
+        if not ref:
+            raise ValueError("엣지의 source 또는 target 참조가 비어 있습니다.")
+        if ref in node_id_map:
+            return node_id_map[ref]
+        if ref in existing_ids:
+            return existing_ids[ref]
+        if ref in existing_by_name:
+            return existing_by_name[ref]
+        lower_candidates = existing_by_lower.get(ref.lower(), [])
+        unique_lower = {c["id"]: c for c in lower_candidates}
+        if len(unique_lower) == 1:
+            return next(iter(unique_lower.keys()))
+        if len(unique_lower) > 1:
+            cands = ", ".join(f"[{c['label']}] {c['name']} (id: {c['id']})" for c in list(unique_lower.values())[:5])
+            raise ValueError(f"엣지 참조 '{ref}'와 일치하는 노드가 여러 개입니다. ID를 지정하세요: {cands}")
+        raise ValueError(f"엣지 연결 대상 노드를 찾을 수 없습니다: '{ref}'")
+
+    # 4. 엣지 생성 또는 중복 스킵
+    for e_item in req.edges:
+        src_id = _resolve_batch_endpoint(e_item.source)
+        tgt_id = _resolve_batch_endpoint(e_item.target)
+        act_norm = (e_item.action or "").strip()
+        dedup_key = (src_id, tgt_id, e_item.type.upper(), act_norm)
+
+        if e_item.skip_if_exists and dedup_key in existing_edges:
+            edges_reused += 1
+            continue
+
+        new_edge_id = create_edge(
+            session,
+            EdgeCreate(
+                source=src_id,
+                target=tgt_id,
+                type=e_item.type,
+                action=e_item.action,
+                properties=e_item.properties,
+                test_status=e_item.test_status,
+            ),
+        )
+        edges_created += 1
+        created_edge_ids.append(new_edge_id)
+        existing_edges[dedup_key] = new_edge_id
+
+    return {
+        "nodes_created": nodes_created,
+        "nodes_reused": nodes_reused,
+        "edges_created": edges_created,
+        "edges_reused": edges_reused,
+        "node_id_map": node_id_map,
+        "created_node_ids": created_node_ids,
+        "created_edge_ids": created_edge_ids,
+    }
+
+
+def batch_update_statuses(session, req: BatchStatusRequest) -> Dict[str, Any]:
+    """
+    여러 노드 또는 엣지의 테스트 상태를 한 번의 요청으로 일괄 갱신하고 연쇄 상태 전파를 수행합니다.
+    - 노드 target_id에는 Neo4j elementId뿐만 아니라 고유 노드 이름(name)도 지정할 수 있습니다.
+    """
+    if not req.updates:
+        raise ValueError("상태를 변경할 대상(updates)을 최소 1개 이상 지정해야 합니다.")
+
+    updated_nodes = 0
+    updated_edges = 0
+    results: List[Dict[str, Any]] = []
+
+    for upd in req.updates:
+        if upd.target_type == "node":
+            if ELEMENT_ID_PATTERN.match(upd.target_id.strip()):
+                resolved_id = upd.target_id.strip()
+            else:
+                resolved_id = resolve_unique_node_id(session, upd.target_id, allow_mock_passthrough=True)
+
+            eff_override = upd.is_manual_override
+            if eff_override is None and upd.status == "Blocked" and upd.override_reason:
+                eff_override = True
+
+            update_node(
+                session,
+                resolved_id,
+                NodeUpdate(
+                    test_status=upd.status,
+                    is_manual_override=eff_override,
+                    override_reason=upd.override_reason,
+                ),
+            )
+            updated_nodes += 1
+            results.append({
+                "target_type": "node",
+                "target_id": upd.target_id,
+                "resolved_id": resolved_id,
+                "status": upd.status,
+            })
+        elif upd.target_type == "edge":
+            new_edge_id = update_edge(
+                session,
+                upd.target_id.strip(),
+                EdgeUpdate(test_status=upd.status),
+            )
+            updated_edges += 1
+            results.append({
+                "target_type": "edge",
+                "target_id": upd.target_id,
+                "resolved_id": new_edge_id,
+                "status": upd.status,
+            })
+        else:
+            raise ValueError(f"지원되지 않는 target_type입니다: '{upd.target_type}'")
+
+    return {
+        "updated_nodes": updated_nodes,
+        "updated_edges": updated_edges,
+        "results": results,
     }
