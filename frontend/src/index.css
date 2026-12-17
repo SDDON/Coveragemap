@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap');
+/* 사내 보안(DLP) 및 오프라인 단독 구동 보장을 위해 외부 Google Fonts CDN 요청을 배제하고 로컬 시스템 폰트 스택을 사용합니다. */
 
 :root {
   /* Clean Light Theme Colors (Miro / Linear Enterprise Style) */
@@ -65,7 +65,7 @@
 
 body {
   margin: 0;
-  font-family: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Malgun Gothic', 'Apple SD Gothic Neo', Roboto, Helvetica, Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   background-color: var(--bg-color);

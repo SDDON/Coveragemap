@@ -166,6 +166,16 @@ def check_file(filepath: str):
                     "snippet": line.strip()
                 })
 
+        # ── Rule 8b: Zero External CDN / Font Request Rule (CSS/HTML) ──
+        if ext in [".css", ".html"] and re.search(r"@import\s+url\(\s*['\"]?https?://", code, re.IGNORECASE):
+            violations.append({
+                "file": rel_path,
+                "line": i,
+                "rule": "Repository Security & Leak Guard",
+                "detail": "외부 CDN/폰트 URL(@import http/https)이 감지되었습니다. 사내 DLP 및 오프라인 구동 보장을 위해 로컬 에셋 또는 시스템 폰트만 사용하세요.",
+                "snippet": line.strip()
+            })
+
         # ── Rule 3: Port Standardization Rule ──
         # (a) Deprecated port 8001 banned everywhere in project code
         if "8001" in code:

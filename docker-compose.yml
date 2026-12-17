@@ -3,11 +3,12 @@ services:
     image: neo4j:5.26-community
     container_name: coveragemap-neo4j
     ports:
-      - "7474:7474" # Neo4j Browser UI
-      - "7687:7687" # Bolt Protocol (FastAPI 연결)
+      - "127.0.0.1:7474:7474" # Neo4j Browser UI (로컬 루프백 전용 바인딩)
+      - "127.0.0.1:7687:7687" # Bolt Protocol (FastAPI 연결, 로컬 루프백 전용 바인딩)
     environment:
       - NEO4J_AUTH=neo4j/password
       - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_dbms_usage__report_enabled=false
     volumes:
       - neo4j_data:/data
       - neo4j_logs:/logs
