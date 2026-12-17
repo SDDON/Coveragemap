@@ -729,6 +729,7 @@ export function useGraphOperations({
       }
       const inheritedDomain = sourceNode?.data?.properties?.domain;
       const initialProperties: Record<string, unknown> = inheritedDomain ? { domain: inheritedDomain } : {};
+      const isContainsQuickCreate = (edgeType || '').toLowerCase() === 'contains' || (edgeType || '').toLowerCase() === 'has';
 
       const newId = await api.nodes.createNode({
         label: newNodeLabel || 'Screen',
@@ -738,6 +739,7 @@ export function useGraphOperations({
 
         test_status: 'Untested',
         properties: initialProperties,
+        ...(isContainsQuickCreate ? { parent_scope_id: sourceId } : {}),
       });
       pushUndo({ type: 'CREATE_NODE', id: newId });
 

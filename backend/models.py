@@ -36,6 +36,7 @@ class NodeCreate(BaseModel):
     test_status: TestStatus = "Untested"
     is_manual_override: Optional[bool] = None
     override_reason: Optional[str] = None
+    parent_scope_id: Optional[str] = None
 
 class NodeUpdate(BaseModel):
     label: Optional[str] = Field(None, pattern=IDENTIFIER_PATTERN)
@@ -78,6 +79,22 @@ class PresetImportRequest(BaseModel):
     description: Optional[str] = ""
     nodes: List[Dict[str, Any]] = Field(default_factory=list)
     edges: List[Dict[str, Any]] = Field(default_factory=list)
+    normalize_legacy: bool = True
+
+class LegacyMigrationRequest(BaseModel):
+    dry_run: bool = False
+
+class LegacyMigrationResponse(BaseModel):
+    status: str = "success"
+    dry_run: bool = False
+    backup_preset_id: Optional[str] = None
+    labels_migrated: int = 0
+    edges_migrated: int = 0
+    checklists_migrated: int = 0
+    props_normalized: int = 0
+    duplicate_names_resolved: int = 0
+    total_changes: int = 0
+    details: List[str] = Field(default_factory=list)
 
 class NodePositionItem(BaseModel):
     id: str

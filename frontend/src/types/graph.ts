@@ -108,6 +108,7 @@ export type ApiNode = {
   override_reason?: string;
   is_global?: boolean;
   description?: string;
+  parent_scope_id?: string;
 };
 
 export type ApiEdge = {

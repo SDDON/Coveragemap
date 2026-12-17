@@ -363,5 +363,31 @@ export const api = {
       }
       return res.json();
     },
+
+    async migrateLegacyGraph(dryRun = false): Promise<{
+      status: string;
+      dry_run: boolean;
+      backup_preset_id?: string | null;
+      labels_migrated: number;
+      edges_migrated: number;
+      checklists_migrated: number;
+      props_normalized: number;
+      duplicate_names_resolved: number;
+      total_changes: number;
+      details: string[];
+    }> {
+      if (!dryRun) {
+        markLocalMutation();
+      }
+      const res = await fetch('/api/graph/migrate-legacy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: dryRun }),
+      });
+      if (!res.ok) {
+        throw new Error(await extractResponseErrorMessage(res, 'Failed to migrate legacy graph data'));
+      }
+      return res.json();
+    },
   },
 };

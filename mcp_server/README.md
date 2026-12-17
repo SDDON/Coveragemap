@@ -16,13 +16,13 @@ run_db.bat
 cd backend && uv run uvicorn main:app --port 8190 --reload
 ```
 
-## 제공 도구 (Tools — 총 24종)
+## 제공 도구 (Tools — 총 25종)
 
 ### 1. 그래프 조회 및 도메인 검색
 | 도구 | 설명 | 예시 |
 |------|------|------|
-| `list_nodes` | 그래프 조회 (`filter`, `domain`, `label`, `test_status` 필터 및 도메인/액션 표시 지원) | "전투 도메인 노드랑 연결 보여줘" |
-| `find_node` | 이름/별칭·도메인(`domain`)·상태(`test_status`)·라벨(`label`)·전역 여부(`is_global`) 조건 검색 | "상점 도메인에서 Failed인 Popup 노드만 찾아줘" |
+| `list_nodes` | 그래프 조회 (`filter`, `domain`, `label`, `test_status` 필터 및 소속 부모·도메인·액션 표시 지원) | "전투 도메인 노드랑 연결 보여줘" |
+| `find_node` | 이름/별칭·도메인(`domain`)·상태(`test_status`)·라벨(`label`)·전역 여부(`is_global`) 조건 검색 (소속 부모 표시 포함) | "상점 도메인에서 Failed인 Popup 노드만 찾아줘" |
 | `get_node_details` | 특정 노드의 도메인, 전역 여부(`is_global`), 체크리스트(`checklist`), 부모-자식 및 진입/진출 엣지 상세 조회 | "보상 팝업 노드 상세 정보 보여줘" |
 
 ### 2. 대량 구축 및 노드·엣지 편집
@@ -64,6 +64,7 @@ cd backend && uv run uvicorn main:app --port 8190 --reload
 | `list_presets` | 저장된 프리셋(샘플 데이터셋, 사용자 워크스페이스, 자동 백업) 목록 조회 | "저장된 프리셋 목록 보여줘" |
 | `load_preset` | 프리셋 불러오기 (`clean=true` 시 기존 그래프 자동 백업 후 교체) | "모바일 게임 QA 가이드 프리셋 새로 불러와줘" |
 | `save_preset` | 현재 그래프 상태를 새 프리셋 JSON으로 저장 | "현재 그래프를 sprint_12_qa 프리셋으로 저장해줘" |
+| `migrate_legacy_data` | 기존 저장 데이터의 구버전 라벨(`Modal`/`API` 등), 대문자 관계 타입(`CONTAINS`/`HAS` 등), 레거시 체크리스트 및 동일 스코프 중복 이름을 사전 자동 백업 후 현행 규격으로 호환 변환 (`dry_run` 미리보기 지원) | "기존 그래프 데이터 최신 규격으로 호환 변환해줘" |
 
 ## 사용 예시
 

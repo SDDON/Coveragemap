@@ -27,7 +27,7 @@
   - QA 엔지니어의 **대화형 플로우 지시(Conversational Prompt via MCP)** — `create_node`/`create_path` 등 MCP 도구로 그래프를 구성.
   - **프리셋(JSON)** — 프리셋 하나가 워크스페이스 하나에 대응하며, 프리셋 관리 화면에서 불러오기/저장.
   - 실제 구동 환경(화면, 버튼, 기능, 외부 인터랙션)에 대한 사용자 레벨의 동작 및 런타임 결과 데이터.
-  - QA 엔지니어가 보유한 테스트 사양서(스프레드시트 TC)는 **MCP 대화의 참고 자료**로 활용합니다(전용 가져오기 기능 없음).
+  - QA 엔지니어가 보유한 테스트 사양서(스프레드시트 TC)는 **세부 조건·수치 확인 및 MCP 대화의 참고 자료**로 활용합니다(전용 가져오기 기능 없음). **시각화 그래프(CoverageMap)는 사람의 직관적인 구조·연관성·영향권 인지에 집중하고, 세부 조건 분기·수치 검증은 테스트 문서로 수행하는 이원화 원칙**을 따릅니다.
 - **범위 제외 (2026-10 결정)**: 외부 LLM API를 이용한 기획서/마크다운 명세 자동 분석과 CSV 일괄 가져오기(Auto Ingest)는 프로젝트 주 목적(그래프 질의 기반 QA 코파일럿)에 비해 과설계로 판단되어 **모두 제거**되었습니다.
 
 ---
@@ -132,7 +132,14 @@ UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= 
   - **7종 엣지 타입 (`EDGE_TYPE_OPTIONS` / `QUICK_CONNECT_EDGE_TYPES`)**: `Transition`, `Contains`, `Displays`, `Depends_On`, `Triggers`, `Tests`, `Return`.
   - 일반 노드/연결 추가·편집(`EditNodeForm.tsx`, `EditEdgeForm.tsx`), 빈 캔버스 드래그 빠른 생성 팝오버(`QuickConnectPopover.tsx`), 가시성 필터(`ViewTab.tsx`) 모두 동일한 SSOT 상수를 참조하여 선택 가능한 타입 목록이 100% 일치해야 합니다.
   - 엣지의 액션/트리거(`action`) 속성은 백엔드 `GET /api/graph` 응답(`e.action`)부터 프론트엔드 레이아웃(`useGraphLayout.ts`의 `rawEdges`), 상태 마킹/편집(`useGraphOperations.ts`), 실행 취소(`useUndoStack.ts`)까지 유실 없이 보존되어 새로고침(F5) 후에도 캔버스 플로팅 배지(`FloatingEdge.tsx`)와 Inspector에 동일하게 표시되어야 합니다.
-- **포함 및 검증 관계**: `Screen` (부모) ➔ `Component` (자식, `Contains`), `TestCase` ➔ `Component` (`Tests`).
+- **포함 및 검증 관계 (2축 컨테이너 & 행위형 전역 데이터 배지)**:
+  - **UI 컨테이너 축**: `Screen` / `Popup` (부모) ➔ `Component` / UI 요소 (자식, `Contains`).
+  - **기능 컨테이너 축**: `System` (부모, 시각적 컨테이너이므로 비-전역 캔버스 노드로 유지) ➔ `Feature` (자식, `Contains`). `System` 컨테이너에서 이미 부모/자식이 있는 외부 화면·컨테이너나 `Data`·전역 배지로 연결할 때는 `Triggers` 등 연동 흐름 엣지를 사용합니다.
+  - **전역 데이터 관심사 배지**: `'재화 소모'`, `'재화 획득'`처럼 여러 기능에 걸치는 데이터 관심사는 복잡한 조건식을 엣지에 적는 대신 심플한 `Data` Global Node(`is_global: true`) 배지로 부착하여 `Globals` 영향도 필터로 파악하고, 상세 조건별 검증은 테스트 문서에서 수행합니다.
+  - **검증 롤업**: `TestCase` ➔ `Component` / `Feature` (`Tests`).
+- **스코프 단위 이름 유일성 및 레거시 호환 변환**:
+  - 자식 노드(`Contains` 하위)는 **동일 부모 컨테이너 내부**에서만, 최상위 루트 노드는 **동일 도메인(`domain`)의 루트 노드들 사이**에서만 이름 중복을 차단합니다(같은 도메인 내 공용 팝업 `#발생 UI` 미구분 실수 방지). 부모나 도메인이 다르면 `#태그` 없이 동명 생성을 허용하며, 검색·MCP에서는 `'부모명 > 자식명'` 또는 `'도메인:노드명'` 경로로 구분합니다.
+  - 구버전 라벨(`Modal`→`Popup`, `API`/`Category`→`System`, `UI_Element`→`Component`), 대문자/레거시 엣지 타입(`CONTAINS`/`HAS`→`Contains` 등), 레거시 체크리스트(`checked` 불리언) 등 기존 저장 데이터는 프리셋 가져오기의 자동 정규화 및 `POST /api/graph/migrate-legacy`(사전 자동 백업 포함)로 무손실 변환됩니다.
 - **선-후행 의존성 (`Depends_On`)**: 선행 TC가 `Failed` 또는 `Blocked`로 전이되면 후행 TC는 자동으로 `Blocked(🟡)`로 전파됩니다.
 - **컴포넌트 자동 롤업**: 타겟 컴포넌트에 연결된 모든 `Tests` 관계의 TC가 `Passed`이면 컴포넌트는 `Passed(🟢)`로 자동 승격됩니다.
 - **수동 차단(Manual Blocked) 지원**: 외부 요인으로 인한 차단 시 Edit Node 패널에서 수동으로 `Blocked` 지정이 가능하며 필수 사유(`override_reason`)를 기록합니다.

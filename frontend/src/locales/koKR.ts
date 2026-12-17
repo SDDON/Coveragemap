@@ -238,6 +238,8 @@ export const koKR = {
     alreadyAttachedBadge: '🏷️ 배지 부착됨',
     newNodeLabelSelectTitle: '새로 생성할 노드의 타입(Label)',
     createAndConnectBtn: (name: string, edgeType: string) => `➕ "${name}" 새 노드 생성 후 (${edgeType}) 연결`,
+    parentScopeTag: (parentName: string) => `📦 ${parentName}`,
+    domainScopeTag: (domainName: string) => `🏷️ ${domainName}`,
   },
 
   // 캔버스 우클릭 메뉴
@@ -497,6 +499,13 @@ export const koKR = {
     importSuccess: (name: string) => `"${name}" 프리셋을 성공적으로 가져왔습니다!`,
     importFailed: '프리셋 JSON 가져오기에 실패했습니다.',
     invalidJsonFile: '유효한 CoverageMap 프리셋 JSON 파일이 아닙니다 (nodes/edges 배열 필요).',
+    migrateBtn: '🔄 레거시 호환 변환',
+    migratingBtn: '변환 중...',
+    migrateTitle: '기존 저장 데이터의 구버전 라벨(Modal/API 등), 관계 타입, 체크리스트 포맷 및 동일 스코프 중복 이름을 자동 백업 후 현행 규격으로 일괄 변환합니다',
+    migrateNoChanges: '현재 그래프가 이미 최신 규격과 100% 호환됩니다 (변환할 레거시 항목 없음).',
+    migrateSuccess: (total: number, labels: number, edges: number, checklists: number, dups: number, backupId?: string | null) =>
+      `레거시 호환 변환 완료 (총 ${total}건 — 라벨 ${labels}, 연결 ${edges}, 체크리스트 ${checklists}, 동명 분리 ${dups})${backupId ? ` · 자동 백업: ${backupId}` : ''}`,
+    migrateFailed: '레거시 데이터 호환 변환에 실패했습니다.',
   },
 
   // 연결선(Edge) 편집 인스펙터 컨텍스트 헤더 및 대리 간선(Proxy Edge) 목록

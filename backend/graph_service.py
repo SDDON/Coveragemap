@@ -407,12 +407,101 @@ def convert_to_response(G: nx.MultiDiGraph, debounce_id: Optional[str] = None) -
 
 from models import NodeCreate, NodeUpdate, EdgeCreate, EdgeUpdate
 
+# ─── Legacy Schema Migration Maps (구버전 저장 데이터 호환 변환 표준) ─────────
+OFFICIAL_NODE_LABELS = (
+    "Feature", "Screen", "Popup", "Component", "Content",
+    "System", "Data", "TestCase", "Node",
+)
+CANONICAL_NODE_LABEL_MAP = {lbl.lower(): lbl for lbl in OFFICIAL_NODE_LABELS}
+LEGACY_NODE_LABEL_MAP = {
+    "modal": "Popup",
+    "dialog": "Popup",
+    "ui_element": "Component",
+    "widget": "Component",
+    "button": "Component",
+    "api": "System",
+    "category": "System",
+    "module": "System",
+    "service": "System",
+}
+
+OFFICIAL_EDGE_TYPES = (
+    "Transition", "Contains", "Displays", "Depends_On",
+    "Triggers", "Tests", "Return",
+)
+CANONICAL_EDGE_TYPE_MAP = {et.lower(): et for et in OFFICIAL_EDGE_TYPES}
+LEGACY_EDGE_TYPE_MAP = {
+    "has": "Contains",
+    "related": "Transition",
+    "flow": "Transition",
+}
+
+
+def normalize_legacy_node_label(raw_label: Optional[str]) -> str:
+    """구버전 또는 대소문자 비표준 노드 라벨을 공식 9종 표준 라벨로 매핑합니다 (미매칭 커스텀 식별자는 보존)."""
+    lbl = (raw_label or "Node").strip() or "Node"
+    low = lbl.lower()
+    if low in CANONICAL_NODE_LABEL_MAP:
+        return CANONICAL_NODE_LABEL_MAP[low]
+    if low in LEGACY_NODE_LABEL_MAP:
+        return LEGACY_NODE_LABEL_MAP[low]
+    return lbl
+
+
+def normalize_legacy_edge_type(raw_type: Optional[str]) -> str:
+    """구버전(HAS, RELATED 등) 또는 대문자(CONTAINS 등) 관계 타입을 공식 7종 표준 타입으로 매핑합니다."""
+    et = (raw_type or "Transition").strip() or "Transition"
+    low = et.lower()
+    if low in CANONICAL_EDGE_TYPE_MAP:
+        return CANONICAL_EDGE_TYPE_MAP[low]
+    if low in LEGACY_EDGE_TYPE_MAP:
+        return LEGACY_EDGE_TYPE_MAP[low]
+    return et
+
+
 def create_node(session, node_data: NodeCreate) -> str:
-    # Check for duplicate name
-    check_query = "MATCH (n) WHERE n.name = $name RETURN elementId(n) as id LIMIT 1"
-    check_result = session.run(check_query, name=node_data.name).single()
+    # 스코프 단위 이름 유일성 검사:
+    # 1) 전역 노드(is_global=true): 전역 노드들 사이에서 유일
+    # 2) 자식 노드(parent_scope_id 지정): 해당 상위 컨테이너의 직속 Contains/Has 자식들 사이에서 유일
+    # 3) 최상위 루트 노드: 동일 domain의 비-전역 루트 노드들 사이에서 유일 (공용 팝업 #발생 UI 미구분 실수 방지)
+    raw_props = node_data.properties or {}
+    is_global_bool = str(raw_props.get("is_global", "false")).lower() == "true"
+    domain_str = str(raw_props.get("domain") or "").strip()
+    parent_scope_id = (getattr(node_data, "parent_scope_id", None) or "").strip() or None
+
+    check_query = """
+    OPTIONAL MATCH (parent)
+    WHERE $parent_scope_id IS NOT NULL AND (elementId(parent) = $parent_scope_id OR parent.id = $parent_scope_id)
+    WITH parent
+    MATCH (n)
+    WHERE n.name = $name
+      AND (
+        CASE
+          WHEN $is_global THEN coalesce(toLower(toString(n.is_global)), 'false') = 'true'
+          WHEN parent IS NOT NULL THEN EXISTS {
+            MATCH (parent)-[pr]->(n)
+            WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS']
+          }
+          ELSE coalesce(toLower(toString(n.is_global)), 'false') <> 'true'
+            AND NOT EXISTS {
+              MATCH (p)-[pr]->(n)
+              WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS']
+                AND coalesce(toLower(toString(p.is_global)), 'false') <> 'true'
+            }
+            AND toLower(trim(coalesce(toString(n.domain), ''))) = toLower($domain)
+        END
+      )
+    RETURN elementId(n) as id LIMIT 1
+    """
+    check_result = session.run(
+        check_query,
+        name=node_data.name,
+        is_global=is_global_bool,
+        domain=domain_str,
+        parent_scope_id=parent_scope_id,
+    ).single()
     if check_result:
-        raise ValueError("중복된 이름입니다. 기존 노드를 재사용하시거나, 구분하려면 해시태그를 붙여주세요 (예: 타이틀 화면 #상점)")
+        raise ValueError("중복된 이름입니다. 동일한 상위 컨테이너 또는 동일한 도메인 루트 내에 이미 같은 이름의 노드가 존재합니다. 구분하려면 해시태그를 붙여주세요 (예: 공용 팝업#발생 UI1)")
 
     effective_test_status = node_data.test_status
     raw_checklist = (node_data.properties or {}).get("checklist") if node_data.properties else None
@@ -449,11 +538,68 @@ def create_node(session, node_data: NodeCreate) -> str:
     return record["id"]
 
 def update_node(session, node_id: str, node_data: NodeUpdate):
-    if node_data.name is not None and node_data.name.strip():
-        dup_query = "MATCH (n) WHERE n.name = $name AND elementId(n) <> $id RETURN elementId(n) AS id LIMIT 1"
-        dup_rec = session.run(dup_query, name=node_data.name, id=node_id).single()
+    has_name_update = node_data.name is not None and bool(node_data.name.strip())
+    has_domain_update = isinstance(node_data.properties, dict) and "domain" in node_data.properties
+    has_global_update = isinstance(node_data.properties, dict) and "is_global" in node_data.properties
+
+    if has_name_update or has_domain_update or has_global_update:
+        new_domain_val = str((node_data.properties or {}).get("domain") or "").strip() if has_domain_update else ""
+        new_global_val = (
+            str((node_data.properties or {}).get("is_global", "false")).lower() == "true"
+            if has_global_update
+            else False
+        )
+        dup_query = """
+        MATCH (self) WHERE elementId(self) = $id
+        OPTIONAL MATCH (parent)-[pr]->(self)
+        WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS']
+          AND coalesce(toLower(toString(parent.is_global)), 'false') <> 'true'
+        WITH self, head(collect(parent)) AS parent,
+             CASE
+               WHEN $has_new_is_global THEN $new_is_global
+               ELSE coalesce(toLower(toString(self.is_global)), 'false') = 'true'
+             END AS eff_global,
+             CASE
+               WHEN $has_new_domain THEN $new_domain
+               ELSE trim(coalesce(toString(self.domain), ''))
+             END AS eff_domain,
+             coalesce($name, self.name) AS eff_name
+        WHERE NOT (
+          self.name = eff_name
+          AND toLower(trim(coalesce(toString(self.domain), ''))) = toLower(eff_domain)
+          AND (coalesce(toLower(toString(self.is_global)), 'false') = 'true') = eff_global
+        )
+        MATCH (n)
+        WHERE n.name = eff_name
+          AND (
+            CASE
+              WHEN eff_global THEN coalesce(toLower(toString(n.is_global)), 'false') = 'true'
+              WHEN parent IS NOT NULL THEN EXISTS {
+                MATCH (parent)-[pr2]->(n)
+                WHERE toUpper(type(pr2)) IN ['CONTAINS', 'HAS']
+              }
+              ELSE coalesce(toLower(toString(n.is_global)), 'false') <> 'true'
+                AND NOT EXISTS {
+                  MATCH (p2)-[pr2]->(n)
+                  WHERE toUpper(type(pr2)) IN ['CONTAINS', 'HAS']
+                    AND coalesce(toLower(toString(p2.is_global)), 'false') <> 'true'
+                }
+                AND toLower(trim(coalesce(toString(n.domain), ''))) = toLower(eff_domain)
+            END
+          )
+          AND elementId(n) <> $id RETURN elementId(n) AS id LIMIT 1
+        """
+        dup_rec = session.run(
+            dup_query,
+            name=node_data.name.strip() if has_name_update else None,
+            id=node_id,
+            has_new_domain=has_domain_update,
+            new_domain=new_domain_val,
+            has_new_is_global=has_global_update,
+            new_is_global=new_global_val,
+        ).single()
         if dup_rec and hasattr(dup_rec, "get") and dup_rec.get("id"):
-            raise ValueError("중복된 이름입니다. 기존 노드를 재사용하시거나, 구분하려면 해시태그를 붙여주세요 (예: 타이틀 화면 #상점)")
+            raise ValueError("중복된 이름입니다. 동일한 상위 컨테이너 또는 동일한 도메인 루트 내에 이미 같은 이름의 노드가 존재합니다. 구분하려면 해시태그를 붙여주세요 (예: 공용 팝업#발생 UI1)")
 
     set_clauses = []
     params = {"id": node_id}
@@ -560,12 +706,18 @@ def _check_contains_hierarchy_invariants(
     WHERE toUpper(type(ch_r)) IN ['CONTAINS', 'HAS']
       AND coalesce(toLower(toString(grandchild.is_global)), 'false') <> 'true'
       AND ($exclude_edge_id IS NULL OR elementId(ch_r) <> $exclude_edge_id)
+    OPTIONAL MATCH (source)-[sib_r]->(sibling)
+    WHERE toUpper(type(sib_r)) IN ['CONTAINS', 'HAS']
+      AND elementId(sibling) <> elementId(target)
+      AND sibling.name = target.name
+      AND ($exclude_edge_id IS NULL OR elementId(sib_r) <> $exclude_edge_id)
     RETURN (
         coalesce(toLower(toString(source.is_global)), 'false') = 'true'
         OR coalesce(toLower(toString(target.is_global)), 'false') = 'true'
     ) AS contains_global_violation,
     count(DISTINCT in_r) > 0 AS multi_parent_violation,
-    (count(DISTINCT gp_r) > 0 OR count(DISTINCT ch_r) > 0) AS max_depth_violation
+    (count(DISTINCT gp_r) > 0 OR count(DISTINCT ch_r) > 0) AS max_depth_violation,
+    count(DISTINCT sib_r) > 0 AS duplicate_sibling_name_violation
     """
     rec = session.run(
         hierarchy_query,
@@ -582,6 +734,8 @@ def _check_contains_hierarchy_invariants(
         raise ValueError("다중 부모 위반(Single Parent): 대상 노드가 이미 다른 상위 컨테이너에 포함되어 있습니다.")
     if rec.get("max_depth_violation") is True:
         raise ValueError("최대 중첩 깊이 초과(Max Depth = 1): 이미 하위 노드를 가진 컨테이너나 다른 컨테이너의 자식 노드에는 포함(Contains/Has) 관계를 중첩할 수 없습니다.")
+    if rec.get("duplicate_sibling_name_violation") is True:
+        raise ValueError("중복된 이름입니다: 동일한 상위 컨테이너 안에 이미 같은 이름의 자식 노드가 존재합니다.")
 
 
 def _check_dependency_cycle_and_self_loop(session, source_id: str, target_id: str, edge_type: str, exclude_edge_id: Optional[str] = None):
@@ -1591,7 +1745,7 @@ def get_impact_scope(session, query_str: str) -> Optional[ImpactScopeResponse]:
             "label": lbl,
             "test_status": status
         })
-        if lbl in ["Screen", "Feature", "TestCase"]:
+        if lbl in ["Screen", "Feature", "Popup", "Content", "System", "Data", "Component", "TestCase"]:
             recommended_scope.append(f"[{lbl}] {nname}")
             
     # 도달 가능한 서브그래프의 엣지들
@@ -1957,29 +2111,77 @@ def get_node_full_details(session, query_str: str) -> Optional[Dict[str, Any]]:
 ELEMENT_ID_PATTERN = re.compile(r"^\d+:[0-9a-fA-F-]+:\d+$")
 
 
+def _format_candidate_context(m: Dict[str, Any]) -> str:
+    """동명 후보 노드를 사용자가 즉시 식별할 수 있도록 '[라벨] 부모 > 이름 [도메인]' 형태로 포맷합니다."""
+    lbl = m.get("label") or "Node"
+    name = m.get("name") or m.get("id")
+    parent_name = (m.get("parent_name") or "").strip()
+    domain_name = (m.get("domain") or "").strip()
+    display_path = f"{parent_name} > {name}" if parent_name else str(name)
+    dom_tag = f" [도메인: {domain_name}]" if domain_name else ""
+    return f"[{lbl}] {display_path}{dom_tag} (id: {m.get('id')})"
+
+
 def resolve_unique_node_id(session, node_ref: str, allow_mock_passthrough: bool = False) -> str:
     """
-    elementId, legacy n.id, 또는 유일한 노드 이름(대소문자 구분 우선, 이후 대소문자 무시)을 실제 Neo4j elementId로 해석합니다.
+    elementId, legacy n.id, 단일 노드명, 또는 스코프 경로('부모명 > 자식명', '도메인:노드명')를 실제 Neo4j elementId로 해석합니다.
     - 일치하는 노드가 없으면 LookupError를 발생시킵니다.
-    - 대소문자 무시 매칭에서 동명/유사 후보가 2개 이상이면 모호성 방지를 위해 ValueError로 후보 ID를 안내합니다.
+    - 동명 후보가 2개 이상이면 모호성 방지를 위해 ValueError로 소속 부모/도메인 및 후보 ID를 안내합니다.
     - allow_mock_passthrough=True인 경우 단위 테스트의 비정형 Mock 세션(matches 리스트 미반환)에서는 원본 문자열을 통과시킵니다.
     """
     ref = (node_ref or "").strip()
     if not ref:
         raise ValueError("노드 식별자가 비어 있습니다.")
 
+    parent_hint: Optional[str] = None
+    parent_leaf: Optional[str] = None
+    if ">" in ref:
+        parts = [p.strip() for p in ref.split(">", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            parent_hint, parent_leaf = parts[0], parts[1]
+
+    domain_hint: Optional[str] = None
+    domain_leaf: Optional[str] = None
+    if ":" in ref and not ELEMENT_ID_PATTERN.match(ref) and parent_hint is None:
+        d_parts = [p.strip() for p in ref.split(":", 1)]
+        if len(d_parts) == 2 and d_parts[0] and d_parts[1]:
+            domain_hint, domain_leaf = d_parts[0], d_parts[1]
+
     lookup_query = """
     OPTIONAL MATCH (n)
-    WHERE elementId(n) = $ref OR n.id = $ref OR toLower(n.name) = toLower($ref)
+    OPTIONAL MATCH (p)-[pr]->(n)
+    WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS']
+      AND coalesce(toLower(toString(p.is_global)), 'false') <> 'true'
+    WITH n, head(collect(p)) AS parent
+    WHERE n IS NOT NULL AND (
+        elementId(n) = $ref
+        OR n.id = $ref
+        OR toLower(n.name) = toLower($ref)
+        OR ($parent_hint IS NOT NULL AND parent IS NOT NULL AND toLower(parent.name) = toLower($parent_hint) AND toLower(n.name) = toLower($parent_leaf))
+        OR ($domain_hint IS NOT NULL AND toLower(trim(coalesce(toString(n.domain), ''))) = toLower($domain_hint) AND toLower(n.name) = toLower($domain_leaf))
+    )
     RETURN collect(CASE WHEN n IS NULL THEN NULL ELSE {
         id: elementId(n),
         name: n.name,
         label: labels(n)[0],
+        domain: n.domain,
+        parent_name: CASE WHEN parent IS NOT NULL THEN parent.name ELSE null END,
         exact_id: (elementId(n) = $ref OR n.id = $ref),
+        exact_scoped: (
+            ($parent_hint IS NOT NULL AND parent IS NOT NULL AND toLower(parent.name) = toLower($parent_hint) AND toLower(n.name) = toLower($parent_leaf))
+            OR ($domain_hint IS NOT NULL AND toLower(trim(coalesce(toString(n.domain), ''))) = toLower($domain_hint) AND toLower(n.name) = toLower($domain_leaf))
+        ),
         exact_case: (n.name = $ref)
     } END) AS matches
     """
-    rec = session.run(lookup_query, ref=ref).single()
+    rec = session.run(
+        lookup_query,
+        ref=ref,
+        parent_hint=parent_hint,
+        parent_leaf=parent_leaf,
+        domain_hint=domain_hint,
+        domain_leaf=domain_leaf,
+    ).single()
     if rec is None or not hasattr(rec, "get") or not isinstance(rec.get("matches"), list):
         if allow_mock_passthrough:
             return ref
@@ -1993,6 +2195,12 @@ def resolve_unique_node_id(session, node_ref: str, allow_mock_passthrough: bool 
     if len(exact_ids) == 1:
         return str(exact_ids[0]["id"])
 
+    exact_scoped = [m for m in matches if m.get("exact_scoped")]
+    if len(exact_scoped) == 1:
+        return str(exact_scoped[0]["id"])
+    if len(exact_scoped) > 1:
+        matches = exact_scoped
+
     exact_cases = [m for m in matches if m.get("exact_case")]
     if len(exact_cases) == 1:
         return str(exact_cases[0]["id"])
@@ -2000,12 +2208,9 @@ def resolve_unique_node_id(session, node_ref: str, allow_mock_passthrough: bool 
     if len(matches) == 1:
         return str(matches[0]["id"])
 
-    candidates = ", ".join(
-        f"[{m.get('label') or 'Node'}] {m.get('name')} (id: {m['id']})"
-        for m in matches[:5]
-    )
+    candidates = ", ".join(_format_candidate_context(m) for m in matches[:5])
     raise ValueError(
-        f"'{ref}' 이름과 일치하는 노드가 {len(matches)}개 존재하여 모호합니다. 정확한 노드 ID를 지정하세요: {candidates}"
+        f"'{ref}' 이름과 일치하는 노드가 {len(matches)}개 존재하여 모호합니다. '부모명 > 자식명', '도메인:노드명', 또는 정확한 ID를 지정하세요: {candidates}"
     )
 
 
@@ -2068,26 +2273,60 @@ def batch_create_subgraph(session, req: BatchSubgraphRequest) -> Dict[str, Any]:
 
     default_domain = (req.default_domain or "").strip() or None
 
-    # 1. 기존 노드 인덱스 1회 프리패치 (O(1) 재사용 및 이름 해석)
+    # 1. 기존 노드 인덱스 1회 프리패치 (O(1) 스코프 재사용 및 경로 기반 이름 해석)
     existing_ids: Dict[str, str] = {}
-    existing_by_name: Dict[str, str] = {}
-    existing_by_lower: Dict[str, List[Dict[str, str]]] = collections.defaultdict(list)
+    existing_by_scoped_key: Dict[tuple, str] = {}
+    existing_by_name_all: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    existing_by_lower: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    existing_by_parent_child_lower: Dict[tuple, List[Dict[str, Any]]] = collections.defaultdict(list)
+    existing_by_domain_name_lower: Dict[tuple, List[Dict[str, Any]]] = collections.defaultdict(list)
 
-    existing_nodes_query = "MATCH (n) RETURN elementId(n) AS id, n.id AS legacy_id, n.name AS name, labels(n)[0] AS label"
+    existing_nodes_query = (
+        "MATCH (n) "
+        "OPTIONAL MATCH (p)-[pr]->(n) "
+        "WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS'] "
+        "AND coalesce(toLower(toString(p.is_global)), 'false') <> 'true' "
+        "WITH n, head(collect(p)) AS parent "
+        "RETURN elementId(n) AS id, n.id AS legacy_id, n.name AS name, labels(n)[0] AS label, "
+        "n.domain AS domain, n.is_global AS is_global, "
+        "CASE WHEN parent IS NOT NULL THEN elementId(parent) ELSE null END AS parent_id, "
+        "CASE WHEN parent IS NOT NULL THEN parent.name ELSE null END AS parent_name"
+    )
+
+    def _index_node_meta(meta: Dict[str, Any]) -> None:
+        nid = meta["id"]
+        existing_ids[nid] = nid
+        if meta.get("legacy_id"):
+            existing_ids[str(meta["legacy_id"])] = nid
+        nname = meta.get("name")
+        if not isinstance(nname, str) or not nname.strip():
+            return
+        is_glob = bool(meta.get("is_global"))
+        pid = meta.get("parent_id")
+        dom_low = str(meta.get("domain") or "").strip().lower()
+        scope_key = ("global", nname) if is_glob else (("child", pid, nname) if pid else ("root", dom_low, nname))
+        existing_by_scoped_key[scope_key] = nid
+        existing_by_name_all[nname].append(meta)
+        existing_by_lower[nname.lower()].append(meta)
+        pname = (meta.get("parent_name") or "").strip()
+        if pname:
+            existing_by_parent_child_lower[(pname.lower(), nname.lower())].append(meta)
+        if dom_low:
+            existing_by_domain_name_lower[(dom_low, nname.lower())].append(meta)
+
     for r in session.run(existing_nodes_query):
         nid = str(r["id"])
-        existing_ids[nid] = nid
-        legacy_id = r.get("legacy_id") if hasattr(r, "get") else None
-        if legacy_id:
-            existing_ids[str(legacy_id)] = nid
-        nname = r.get("name") if hasattr(r, "get") else None
-        if isinstance(nname, str) and nname.strip():
-            existing_by_name[nname] = nid
-            existing_by_lower[nname.lower()].append({
-                "id": nid,
-                "name": nname,
-                "label": str((r.get("label") if hasattr(r, "get") else None) or "Node"),
-            })
+        raw_glob = r.get("is_global") if hasattr(r, "get") else None
+        _index_node_meta({
+            "id": nid,
+            "legacy_id": r.get("legacy_id") if hasattr(r, "get") else None,
+            "name": r.get("name") if hasattr(r, "get") else None,
+            "label": str((r.get("label") if hasattr(r, "get") else None) or "Node"),
+            "domain": r.get("domain") if hasattr(r, "get") else None,
+            "is_global": str(raw_glob).lower() == "true" if raw_glob is not None else False,
+            "parent_id": r.get("parent_id") if hasattr(r, "get") else None,
+            "parent_name": r.get("parent_name") if hasattr(r, "get") else None,
+        })
 
     # 2. 기존 엣지 인덱스 1회 프리패치 (skip_if_exists 중복 방지용)
     existing_edges: Dict[tuple, str] = {}
@@ -2106,7 +2345,29 @@ def batch_create_subgraph(session, req: BatchSubgraphRequest) -> Dict[str, Any]:
             )
             existing_edges[key] = str(r["id"])
 
+    # 같은 배치 내 Contains/Has 부모 참조 사전 파악 (부모 컨테이너가 먼저 오도록 정렬 없이도 ref 매핑 지원)
+    planned_parent_ref_by_target: Dict[str, str] = {}
+    for e_item in req.edges:
+        if str(e_item.type or "").upper() in CONTAINS_EDGE_TYPES:
+            tgt_ref = (e_item.target or "").strip()
+            src_ref = (e_item.source or "").strip()
+            if tgt_ref and src_ref:
+                planned_parent_ref_by_target[tgt_ref] = src_ref
+
+    batch_name_counts = collections.Counter(item.name.strip() for item in req.nodes if item.name and item.name.strip())
+
+    # 부모 노드가 자식 노드보다 뒤에 선언된 경우에도 parent_scope_id가 해석되도록 비-자식 노드를 먼저 처리합니다.
+    indexed_nodes = list(enumerate(req.nodes))
+    ordered_nodes = sorted(
+        indexed_nodes,
+        key=lambda pair: (
+            1 if (((pair[1].ref or "").strip() or pair[1].name.strip()) in planned_parent_ref_by_target) else 0,
+            pair[0],
+        ),
+    )
+
     node_id_map: Dict[str, str] = {}
+    batch_ref_meta: Dict[str, Dict[str, Any]] = {}
     created_node_ids: List[str] = []
     created_edge_ids: List[str] = []
     nodes_created = 0
@@ -2114,26 +2375,108 @@ def batch_create_subgraph(session, req: BatchSubgraphRequest) -> Dict[str, Any]:
     edges_created = 0
     edges_reused = 0
 
-    # 3. 노드 생성 또는 기존 노드 재사용
-    for item in req.nodes:
+    def _resolve_batch_endpoint(raw_ref: str) -> str:
+        ref = (raw_ref or "").strip()
+        if not ref:
+            raise ValueError("엣지의 source 또는 target 참조가 비어 있습니다.")
+        if ref in node_id_map:
+            return node_id_map[ref]
+        if ref in existing_ids:
+            return existing_ids[ref]
+        if ">" in ref:
+            p_part, c_part = [x.strip() for x in ref.split(">", 1)]
+            if p_part and c_part:
+                p_matches = {m["id"]: m for m in existing_by_parent_child_lower.get((p_part.lower(), c_part.lower()), [])}
+                if len(p_matches) == 1:
+                    return next(iter(p_matches.keys()))
+                if len(p_matches) > 1:
+                    cands = ", ".join(_format_candidate_context(c) for c in list(p_matches.values())[:5])
+                    raise ValueError(f"엣지 참조 '{ref}'와 일치하는 노드가 여러 개입니다: {cands}")
+        if ":" in ref and not ELEMENT_ID_PATTERN.match(ref):
+            d_part, n_part = [x.strip() for x in ref.split(":", 1)]
+            if d_part and n_part:
+                d_matches = {m["id"]: m for m in existing_by_domain_name_lower.get((d_part.lower(), n_part.lower()), [])}
+                if len(d_matches) == 1:
+                    return next(iter(d_matches.keys()))
+                if len(d_matches) > 1:
+                    cands = ", ".join(_format_candidate_context(c) for c in list(d_matches.values())[:5])
+                    raise ValueError(f"엣지 참조 '{ref}'와 일치하는 노드가 여러 개입니다: {cands}")
+
+        exact_name_cands = {m["id"]: m for m in existing_by_name_all.get(ref, [])}
+        if len(exact_name_cands) == 1:
+            return next(iter(exact_name_cands.keys()))
+        if len(exact_name_cands) > 1:
+            cands = ", ".join(_format_candidate_context(c) for c in list(exact_name_cands.values())[:5])
+            raise ValueError(f"엣지 참조 '{ref}'와 일치하는 동명 노드가 여러 개입니다. ref, '부모 > 자식', '도메인:이름', 또는 ID를 지정하세요: {cands}")
+
+        lower_candidates = existing_by_lower.get(ref.lower(), [])
+        unique_lower = {c["id"]: c for c in lower_candidates}
+        if len(unique_lower) == 1:
+            return next(iter(unique_lower.keys()))
+        if len(unique_lower) > 1:
+            cands = ", ".join(_format_candidate_context(c) for c in list(unique_lower.values())[:5])
+            raise ValueError(f"엣지 참조 '{ref}'와 일치하는 노드가 여러 개입니다. ID를 지정하세요: {cands}")
+        raise ValueError(f"엣지 연결 대상 노드를 찾을 수 없습니다: '{ref}'")
+
+    # 3. 노드 생성 또는 기존 스코프 노드 재사용
+    for _orig_idx, item in ordered_nodes:
         clean_name = item.name.strip()
         if not clean_name:
             raise ValueError("노드 이름(name)은 비어 있을 수 없습니다.")
         ref_key = (item.ref or "").strip() or clean_name
 
-        if clean_name in existing_by_name and item.reuse_if_exists:
-            resolved_id = existing_by_name[clean_name]
+        props = dict(item.properties or {})
+        eff_is_global = (
+            bool(item.is_global)
+            if item.is_global is not None
+            else (str(props.get("is_global", "false")).lower() == "true")
+        )
+        if item.is_global is not None:
+            props["is_global"] = "true" if eff_is_global else "false"
+        eff_domain = (item.domain if item.domain is not None else (props.get("domain") or default_domain))
+        eff_domain_str = str(eff_domain).strip() if eff_domain is not None else ""
+        if eff_domain_str:
+            props["domain"] = eff_domain_str
+        if isinstance(item.checklist, list):
+            props["checklist"] = _normalize_checklist_items(item.checklist)
+
+        planned_parent_ref = planned_parent_ref_by_target.get(ref_key)
+        if not planned_parent_ref and batch_name_counts[clean_name] == 1:
+            planned_parent_ref = planned_parent_ref_by_target.get(clean_name)
+
+        resolved_parent_id: Optional[str] = None
+        resolved_parent_name: Optional[str] = None
+        if planned_parent_ref and not eff_is_global:
+            try:
+                resolved_parent_id = _resolve_batch_endpoint(planned_parent_ref)
+                if planned_parent_ref in batch_ref_meta:
+                    resolved_parent_name = batch_ref_meta[planned_parent_ref].get("name")
+            except ValueError:
+                resolved_parent_id = None
+
+        scope_key = (
+            ("global", clean_name)
+            if eff_is_global
+            else (("child", resolved_parent_id, clean_name) if resolved_parent_id else ("root", eff_domain_str.lower(), clean_name))
+        )
+
+        reused_id: Optional[str] = None
+        if item.reuse_if_exists:
+            if scope_key in existing_by_scoped_key:
+                reused_id = existing_by_scoped_key[scope_key]
+            elif (
+                not resolved_parent_id
+                and item.domain is None
+                and batch_name_counts[clean_name] == 1
+            ):
+                root_cands = [m for m in existing_by_name_all.get(clean_name, []) if not m.get("parent_id")]
+                if len(root_cands) == 1:
+                    reused_id = root_cands[0]["id"]
+
+        if reused_id is not None:
+            resolved_id = reused_id
             nodes_reused += 1
         else:
-            props = dict(item.properties or {})
-            if item.is_global is not None:
-                props["is_global"] = "true" if bool(item.is_global) else "false"
-            eff_domain = (item.domain if item.domain is not None else default_domain)
-            if eff_domain is not None and str(eff_domain).strip():
-                props["domain"] = str(eff_domain).strip()
-            if isinstance(item.checklist, list):
-                props["checklist"] = _normalize_checklist_items(item.checklist)
-
             resolved_id = create_node(
                 session,
                 NodeCreate(
@@ -2145,39 +2488,27 @@ def batch_create_subgraph(session, req: BatchSubgraphRequest) -> Dict[str, Any]:
                     test_status=item.test_status,
                     is_manual_override=item.is_manual_override,
                     override_reason=item.override_reason,
+                    parent_scope_id=resolved_parent_id,
                 ),
             )
             nodes_created += 1
             created_node_ids.append(resolved_id)
-            existing_ids[resolved_id] = resolved_id
-            existing_by_name[clean_name] = resolved_id
-            existing_by_lower[clean_name.lower()].append({
+            new_meta = {
                 "id": resolved_id,
+                "legacy_id": None,
                 "name": clean_name,
                 "label": item.label,
-            })
+                "domain": eff_domain_str or None,
+                "is_global": eff_is_global,
+                "parent_id": resolved_parent_id,
+                "parent_name": resolved_parent_name,
+            }
+            _index_node_meta(new_meta)
 
         node_id_map[ref_key] = resolved_id
-        node_id_map[clean_name] = resolved_id
-
-    def _resolve_batch_endpoint(raw_ref: str) -> str:
-        ref = (raw_ref or "").strip()
-        if not ref:
-            raise ValueError("엣지의 source 또는 target 참조가 비어 있습니다.")
-        if ref in node_id_map:
-            return node_id_map[ref]
-        if ref in existing_ids:
-            return existing_ids[ref]
-        if ref in existing_by_name:
-            return existing_by_name[ref]
-        lower_candidates = existing_by_lower.get(ref.lower(), [])
-        unique_lower = {c["id"]: c for c in lower_candidates}
-        if len(unique_lower) == 1:
-            return next(iter(unique_lower.keys()))
-        if len(unique_lower) > 1:
-            cands = ", ".join(f"[{c['label']}] {c['name']} (id: {c['id']})" for c in list(unique_lower.values())[:5])
-            raise ValueError(f"엣지 참조 '{ref}'와 일치하는 노드가 여러 개입니다. ID를 지정하세요: {cands}")
-        raise ValueError(f"엣지 연결 대상 노드를 찾을 수 없습니다: '{ref}'")
+        if batch_name_counts[clean_name] == 1:
+            node_id_map[clean_name] = resolved_id
+        batch_ref_meta[ref_key] = {"id": resolved_id, "name": clean_name}
 
     # 4. 엣지 생성 또는 중복 스킵
     for e_item in req.edges:
@@ -2275,4 +2606,158 @@ def batch_update_statuses(session, req: BatchStatusRequest) -> Dict[str, Any]:
         "updated_nodes": updated_nodes,
         "updated_edges": updated_edges,
         "results": results,
+    }
+
+
+def migrate_legacy_graph(session, dry_run: bool = False) -> Dict[str, Any]:
+    """
+    기존 Neo4j에 저장되어 있던 구버전 스키마 데이터를 현행 SSOT 규격으로 안전하게 호환 변환(Migration)합니다.
+    1) 구버전 노드 라벨 정규화 (Modal -> Popup, API/Category -> System, UI_Element -> Component 등)
+    2) 구버전/대문자 관계 타입 정규화 (CONTAINS/HAS -> Contains, RELATED -> Transition, RETURN -> Return + weight=0 등)
+    3) 체크리스트 레거시 포맷(checked: bool 등) -> {id, text, status} 정규화 및 is_global/is_manual_override 타입 정규화
+    4) 동일 스코프(같은 전역 공간, 같은 부모 컨테이너, 같은 도메인 루트) 내 중복 이름에 한해 '#2', '#3' 구분 접미사 부여
+       (서로 다른 부모나 다른 도메인 간의 동명 노드는 스코프 단위 유일성 정책에 따라 그대로 보존)
+    """
+    labels_migrated = 0
+    edges_migrated = 0
+    checklists_migrated = 0
+    props_normalized = 0
+    duplicate_names_resolved = 0
+    details: List[str] = []
+
+    # 1. 노드 스캔 (라벨, 프로퍼티, 체크리스트, 소속 부모 스코프 수집)
+    node_rows = list(session.run(
+        "MATCH (n) "
+        "OPTIONAL MATCH (p)-[pr]->(n) "
+        "WHERE toUpper(type(pr)) IN ['CONTAINS', 'HAS'] "
+        "AND coalesce(toLower(toString(p.is_global)), 'false') <> 'true' "
+        "WITH n, head(collect(p)) AS parent "
+        "RETURN elementId(n) AS id, labels(n) AS labels, n.name AS name, properties(n) AS props, "
+        "CASE WHEN parent IS NOT NULL THEN elementId(parent) ELSE null END AS parent_id "
+        "ORDER BY elementId(n) ASC"
+    ))
+
+    scope_seen_names: Dict[tuple, Set[str]] = collections.defaultdict(set)
+
+    for row in node_rows:
+        nid = str(row["id"])
+        raw_labels = [str(l) for l in (row.get("labels") or []) if l]
+        primary_label = raw_labels[0] if raw_labels else "Node"
+        target_label = normalize_legacy_node_label(primary_label)
+
+        if target_label != primary_label and re.fullmatch(IDENTIFIER_PATTERN, target_label):
+            labels_migrated += 1
+            details.append(f"노드 라벨 변환: '{row.get('name') or nid}' ({primary_label} → {target_label})")
+            if not dry_run:
+                rm_clause = " ".join(f"REMOVE n:`{l}`" for l in raw_labels if re.fullmatch(IDENTIFIER_PATTERN, l))
+                session.run(f"MATCH (n) WHERE elementId(n) = $id {rm_clause} SET n:`{target_label}`", id=nid)
+
+        raw_props = dict(row.get("props") or {})
+        prop_updates: Dict[str, Any] = {}
+
+        # is_global boolean -> 'true' / 'false' 문자열 정규화
+        if "is_global" in raw_props and isinstance(raw_props["is_global"], bool):
+            prop_updates["is_global"] = "true" if raw_props["is_global"] else "false"
+            props_normalized += 1
+
+        # is_manual_override 문자열 -> boolean 정규화
+        if "is_manual_override" in raw_props and isinstance(raw_props["is_manual_override"], str):
+            prop_updates["is_manual_override"] = raw_props["is_manual_override"].strip().lower() == "true"
+            props_normalized += 1
+
+        # 체크리스트 레거시 포맷(checked boolean / id 누락) 정규화
+        deserialized = deserialize_props_from_neo4j({"checklist": raw_props.get("checklist")})
+        parsed_cl = deserialized.get("checklist")
+        if isinstance(parsed_cl, list) and len(parsed_cl) > 0:
+            needs_cl_migration = any(
+                not isinstance(it, dict)
+                or "checked" in it
+                or not it.get("id")
+                or it.get("status") not in ("Untested", "Passed", "Failed", "Blocked")
+                for it in parsed_cl
+            )
+            if needs_cl_migration:
+                cleaned_cl = []
+                for norm_it in _normalize_checklist_items(parsed_cl):
+                    item_copy = dict(norm_it)
+                    item_copy.pop("checked", None)
+                    cleaned_cl.append(item_copy)
+                prop_updates["checklist"] = json.dumps(cleaned_cl, ensure_ascii=False)
+                checklists_migrated += 1
+                details.append(f"체크리스트 포맷 정규화: '{row.get('name') or nid}' ({len(cleaned_cl)}개 항목)")
+
+        # 동일 스코프 중복 이름 자동 해소
+        eff_is_global = str(prop_updates.get("is_global", raw_props.get("is_global", "false"))).lower() == "true"
+        parent_id = row.get("parent_id")
+        eff_domain = str(raw_props.get("domain") or "").strip().lower()
+        scope_bucket_key = ("global",) if eff_is_global else (("child", parent_id) if parent_id else ("root", eff_domain))
+
+        curr_name = str(row.get("name") or "").strip()
+        if curr_name:
+            used_in_scope = scope_seen_names[scope_bucket_key]
+            if curr_name in used_in_scope:
+                seq = 2
+                candidate_name = f"{curr_name} #{seq}"
+                while candidate_name in used_in_scope:
+                    seq += 1
+                    candidate_name = f"{curr_name} #{seq}"
+                used_in_scope.add(candidate_name)
+                prop_updates["name"] = candidate_name
+                duplicate_names_resolved += 1
+                details.append(f"동일 스코프 중복 이름 분리: '{curr_name}' → '{candidate_name}'")
+            else:
+                used_in_scope.add(curr_name)
+
+        if prop_updates and not dry_run:
+            session.run("MATCH (n) WHERE elementId(n) = $id SET n += $updates", id=nid, updates=prop_updates)
+
+    # 2. 엣지 스캔 (관계 타입 정규화 및 Return weight=0 보정)
+    edge_rows = list(session.run(
+        "MATCH (a)-[r]->(b) "
+        "RETURN elementId(r) AS id, type(r) AS rel_type, properties(r) AS props "
+        "ORDER BY elementId(r) ASC"
+    ))
+    for erow in edge_rows:
+        eid = str(erow["id"])
+        orig_type = str(erow.get("rel_type") or "Transition")
+        target_type = normalize_legacy_edge_type(orig_type)
+        e_props = dict(erow.get("props") or {})
+        needs_return_weight = (target_type == "Return" and e_props.get("weight") != 0)
+
+        if target_type != orig_type and re.fullmatch(IDENTIFIER_PATTERN, target_type):
+            edges_migrated += 1
+            details.append(f"엣지 타입 변환: {eid} ({orig_type} → {target_type})")
+            if not dry_run:
+                if target_type == "Return":
+                    e_props["weight"] = 0
+                session.run(
+                    f"MATCH (a)-[r]->(b) WHERE elementId(r) = $id "
+                    f"CREATE (a)-[r2:`{target_type}`]->(b) "
+                    f"SET r2 = $props "
+                    f"DELETE r",
+                    id=eid,
+                    props=e_props,
+                )
+        elif needs_return_weight:
+            props_normalized += 1
+            if not dry_run:
+                session.run("MATCH ()-[r]->() WHERE elementId(r) = $id SET r.weight = 0", id=eid)
+
+    total_changes = (
+        labels_migrated
+        + edges_migrated
+        + checklists_migrated
+        + props_normalized
+        + duplicate_names_resolved
+    )
+    return {
+        "status": "success",
+        "dry_run": dry_run,
+        "labels_migrated": labels_migrated,
+        "edges_migrated": edges_migrated,
+        "checklists_migrated": checklists_migrated,
+        "props_normalized": props_normalized,
+        "duplicate_names_resolved": duplicate_names_resolved,
+        "total_changes": total_changes,
+        "details": details[:50],
     }

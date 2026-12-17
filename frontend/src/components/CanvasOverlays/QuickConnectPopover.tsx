@@ -167,6 +167,9 @@ export const QuickConnectPopover: React.FC<QuickConnectPopoverProps> = ({
           candidates.slice(0, 10).map(cand => {
             const candName = cand.data?.name || cand.id;
             const candLabel = cand.data?.label || 'Node';
+            const candParent = cand.parentId ? nodes.find(p => p.id === cand.parentId) : undefined;
+            const candParentName = candParent?.data?.name || '';
+            const candDomain = String(cand.data?.properties?.domain || candParent?.data?.properties?.domain || '').trim();
             const connBadge = getConnectionBadge(cand);
             return (
               <button
@@ -177,6 +180,16 @@ export const QuickConnectPopover: React.FC<QuickConnectPopoverProps> = ({
               >
                 <div className="quick-connect-item-main">
                   <span className="quick-connect-item-name" title={candName}>{candName}</span>
+                  {candParentName && (
+                    <span className="quick-connect-connected-badge tone-in">
+                      {t.quickConnect.parentScopeTag(candParentName)}
+                    </span>
+                  )}
+                  {!candParentName && candDomain && (
+                    <span className="quick-connect-connected-badge tone-badge">
+                      {t.quickConnect.domainScopeTag(candDomain)}
+                    </span>
+                  )}
                   {connBadge && (
                     <span className={`quick-connect-connected-badge tone-${connBadge.tone}`}>
                       {connBadge.text}

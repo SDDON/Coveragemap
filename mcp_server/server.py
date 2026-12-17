@@ -879,6 +879,20 @@ async def list_tools():
                 "required": ["preset_id", "name"]
             }
         ),
+        Tool(
+            name="migrate_legacy_data",
+            description="기존에 저장되어 있던 Neo4j 그래프의 구버전 라벨(Modal/API/UI_Element 등), 관계 타입(대문자 CONTAINS/HAS/RELATED 등), 체크리스트 레거시 포맷(checked 불리언), 동일 스코프 중복 이름을 현행 규격으로 호환 변환합니다 (변경 발생 시 사전 자동 백업 생성).",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "true면 실제 DB를 수정하지 않고 변환 예정 내역만 미리 조회합니다 (기본값: false)",
+                        "default": False
+                    }
+                }
+            }
+        ),
     ]
 
 
@@ -898,10 +912,16 @@ async def call_tool(name: str, arguments: dict):
         if not isinstance(data, dict):
             return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
         
-        # Format nodes for readability (with optional domain / label / test_status filtering)
+        # Format nodes for readability (with optional domain / label / test_status filtering & parent scope context)
         all_nodes = data.get("nodes", [])
         all_edges = data.get("edges", [])
         id_to_name = {n["id"]: n["name"] for n in all_nodes}
+        parent_name_by_child: dict[str, str] = {}
+        for e in all_edges:
+            if str(e.get("type") or "").upper() in ("CONTAINS", "HAS"):
+                p_name = id_to_name.get(e.get("source"))
+                if p_name and e.get("target"):
+                    parent_name_by_child[e["target"]] = p_name
 
         domain_filter = (arguments.get("domain") or "").strip().lower()
         label_filter = (arguments.get("label") or "").strip().lower()
@@ -934,12 +954,14 @@ async def call_tool(name: str, arguments: dict):
         for n in nodes:
             status_icon = {"Passed": "✅", "Failed": "❌", "Blocked": "🟡", "Untested": "⬜"}.get(n.get("test_status"), "⬜")
             props = n.get("properties") or {}
+            p_name = parent_name_by_child.get(n["id"])
+            parent_tag = f" [소속: {p_name}]" if p_name else ""
             n_domain = str(props.get("domain") or "").strip()
             domain_tag = f" [도메인: {n_domain}]" if n_domain else ""
             raw_is_global = props.get("is_global", n.get("is_global", "false"))
             global_tag = " [🌐 Global]" if str(raw_is_global).lower() == "true" else ""
             aliases_str = ", ".join(n.get("aliases", []))
-            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{domain_tag}{global_tag}  (id: {n['id']})")
+            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{parent_tag}{domain_tag}{global_tag}  (id: {n['id']})")
             if aliases_str:
                 lines.append(f"      aliases: {aliases_str}")
         
@@ -1012,37 +1034,79 @@ async def call_tool(name: str, arguments: dict):
         if len(raw_node_refs) < 2:
             return [TextContent(type="text", text="Error: 최소 2개의 노드 ID가 필요합니다.")]
         
-        # Get node names for display & automatic unique-name resolution
+        # Get node names for display & automatic unique/scoped-name resolution ('부모 > 자식' / '도메인:이름')
         data = _api("GET", "/api/graph")
         if _is_error(data):
             return [TextContent(type="text", text=data)]
         id_to_name = {}
-        name_to_id = {}
+        exact_name_to_nodes: dict[str, list[dict]] = {}
         lower_to_candidates: dict[str, list[dict]] = {}
+        parent_child_lower: dict[tuple, list[dict]] = {}
+        domain_name_lower: dict[tuple, list[dict]] = {}
+        parent_name_by_child: dict[str, str] = {}
         if isinstance(data, dict):
-            for n in data.get("nodes", []):
+            all_g_nodes = data.get("nodes", [])
+            all_g_edges = data.get("edges", [])
+            for n in all_g_nodes:
                 nid = n.get("id")
                 nname = n.get("name")
                 if nid:
                     id_to_name[nid] = nname or nid
+            for e in all_g_edges:
+                if str(e.get("type") or "").upper() in ("CONTAINS", "HAS"):
+                    pname = id_to_name.get(e.get("source"))
+                    if pname and e.get("target"):
+                        parent_name_by_child[e["target"]] = pname
+            for n in all_g_nodes:
+                nid = n.get("id")
+                nname = n.get("name")
                 if nid and isinstance(nname, str) and nname.strip():
-                    name_to_id[nname] = nid
+                    exact_name_to_nodes.setdefault(nname, []).append(n)
                     lower_to_candidates.setdefault(nname.lower(), []).append(n)
+                    pname = parent_name_by_child.get(nid)
+                    if pname:
+                        parent_child_lower.setdefault((pname.lower(), nname.lower()), []).append(n)
+                    ndom = str((n.get("properties") or {}).get("domain") or "").strip()
+                    if ndom:
+                        domain_name_lower.setdefault((ndom.lower(), nname.lower()), []).append(n)
 
         resolved_ids: list[str] = []
         for raw_ref in raw_node_refs:
             ref = str(raw_ref).strip()
             if ref in id_to_name:
                 resolved_ids.append(ref)
-            elif ref in name_to_id:
-                resolved_ids.append(name_to_id[ref])
+                continue
+            scoped_cands: list[dict] | None = None
+            if ">" in ref:
+                p_part, c_part = [x.strip() for x in ref.split(">", 1)]
+                if p_part and c_part:
+                    scoped_cands = parent_child_lower.get((p_part.lower(), c_part.lower()), [])
+            elif ":" in ref:
+                d_part, n_part = [x.strip() for x in ref.split(":", 1)]
+                if d_part and n_part and (d_part.lower(), n_part.lower()) in domain_name_lower:
+                    scoped_cands = domain_name_lower.get((d_part.lower(), n_part.lower()), [])
+
+            if scoped_cands is not None:
+                if len(scoped_cands) == 1:
+                    resolved_ids.append(scoped_cands[0]["id"])
+                    continue
+                elif len(scoped_cands) > 1:
+                    cand_str = ", ".join(f"{c.get('name')} (id: {c.get('id')})" for c in scoped_cands[:5])
+                    return [TextContent(type="text", text=f"Error: '{ref}' 경로와 일치하는 노드가 여러 개입니다: {cand_str}")]
+
+            exact_cands = exact_name_to_nodes.get(ref, [])
+            if len(exact_cands) == 1:
+                resolved_ids.append(exact_cands[0]["id"])
             else:
-                cands = lower_to_candidates.get(ref.lower(), [])
+                cands = exact_cands if len(exact_cands) > 1 else lower_to_candidates.get(ref.lower(), [])
                 if len(cands) == 1:
                     resolved_ids.append(cands[0]["id"])
                 elif len(cands) > 1:
-                    cand_str = ", ".join(f"{c.get('name')} (id: {c.get('id')})" for c in cands[:5])
-                    return [TextContent(type="text", text=f"Error: '{ref}' 이름의 노드가 여러 개입니다. 정확한 노드 ID를 지정하세요: {cand_str}")]
+                    cand_str = ", ".join(
+                        f"{parent_name_by_child.get(c.get('id')) + ' > ' if parent_name_by_child.get(c.get('id')) else ''}{c.get('name')} (id: {c.get('id')})"
+                        for c in cands[:5]
+                    )
+                    return [TextContent(type="text", text=f"Error: '{ref}' 이름의 노드가 여러 개입니다. '부모 > 자식', '도메인:이름', 또는 정확한 노드 ID를 지정하세요: {cand_str}")]
                 else:
                     resolved_ids.append(ref)
         
@@ -1375,8 +1439,18 @@ async def call_tool(name: str, arguments: dict):
         if not isinstance(data, dict):
             return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {data}")]
         
+        all_g_nodes = data.get("nodes", [])
+        all_g_edges = data.get("edges", [])
+        id_to_name = {n["id"]: n.get("name", n["id"]) for n in all_g_nodes if n.get("id")}
+        parent_name_by_child: dict[str, str] = {}
+        for e in all_g_edges:
+            if str(e.get("type") or "").upper() in ("CONTAINS", "HAS"):
+                pname = id_to_name.get(e.get("source"))
+                if pname and e.get("target"):
+                    parent_name_by_child[e["target"]] = pname
+
         matches = []
-        for n in data.get("nodes", []):
+        for n in all_g_nodes:
             n_name = str(n.get("name", "")).lower()
             n_aliases = [str(a).lower() for a in (n.get("aliases") or [])]
             if search and (search not in n_name and not any(search in a for a in n_aliases)):
@@ -1403,14 +1477,18 @@ async def call_tool(name: str, arguments: dict):
         for n in matches:
             status_icon = {"Passed": "✅", "Failed": "❌", "Blocked": "🟡", "Untested": "⬜"}.get(n.get("test_status"), "⬜")
             props = n.get("properties") or {}
+            p_name = parent_name_by_child.get(n["id"])
+            parent_tag = f" [소속: {p_name}]" if p_name else ""
             n_domain = str(props.get("domain") or "").strip()
             domain_tag = f" [도메인: {n_domain}]" if n_domain else ""
             raw_is_global = props.get("is_global", n.get("is_global", "false"))
             node_is_global = str(raw_is_global).lower() == "true"
             global_tag = " [🌐 Global]" if node_is_global else ""
-            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{domain_tag}{global_tag}")
+            lines.append(f"  {status_icon} [{n['label']}] {n['name']}{parent_tag}{domain_tag}{global_tag}")
             lines.append(f"      id: {n['id']}")
             if include_details:
+                if p_name:
+                    lines.append(f"      parent: {p_name}")
                 if n_domain:
                     lines.append(f"      domain: {n_domain}")
                 lines.append(f"      is_global: {str(node_is_global).lower()}")
@@ -1753,6 +1831,32 @@ async def call_tool(name: str, arguments: dict):
             type="text",
             text=f"프리셋 저장 완료: '{result.get('name')}' (id: {result.get('preset_id')}, 노드 {result.get('node_count', 0)}개, 엣지 {result.get('edge_count', 0)}개)"
         )]
+
+    elif name == "migrate_legacy_data":
+        dry_run = bool(arguments.get("dry_run", False))
+        result = _api("POST", "/api/graph/migrate-legacy", {"dry_run": dry_run})
+        if _is_error(result):
+            return [TextContent(type="text", text=result)]
+        if not isinstance(result, dict):
+            return [TextContent(type="text", text=f"Error: 백엔드 응답 형식이 올바르지 않습니다: {result}")]
+
+        total = result.get("total_changes", 0)
+        mode_label = "미리보기(Dry-Run)" if dry_run else "레거시 데이터 호환 변환 완료"
+        if total == 0:
+            return [TextContent(type="text", text=f"✅ {mode_label}: 현재 그래프가 이미 최신 규격과 100% 호환됩니다 (변환 대상 0건).")]
+
+        backup_note = f"\n• 사전 자동 백업: {result.get('backup_preset_id')}" if result.get("backup_preset_id") else ""
+        lines = [
+            f"🔄 {mode_label} (총 {total}건){backup_note}",
+            f"• 구버전 노드 라벨 변환: {result.get('labels_migrated', 0)}건",
+            f"• 구버전/대문자 엣지 타입 변환: {result.get('edges_migrated', 0)}건",
+            f"• 레거시 체크리스트 포맷 정규화: {result.get('checklists_migrated', 0)}건",
+            f"• 기타 속성 정규화: {result.get('props_normalized', 0)}건",
+            f"• 동일 스코프 중복 이름 분리: {result.get('duplicate_names_resolved', 0)}건",
+        ]
+        for d in (result.get("details") or [])[:15]:
+            lines.append(f"  - {d}")
+        return [TextContent(type="text", text="\n".join(lines))]
     
     return [TextContent(type="text", text=f"Unknown tool: {name}")]
 

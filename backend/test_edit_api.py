@@ -326,3 +326,127 @@ def test_domain_filtering_in_next_targets_and_audit():
     assert [m["id"] for m in shop_audit.missing_nodes] == ["n_s1"]
 
 
+def test_scoped_node_resolution_and_legacy_migration():
+    from graph_service import (
+        resolve_unique_node_id,
+        migrate_legacy_graph,
+        normalize_legacy_node_label,
+        normalize_legacy_edge_type,
+    )
+    from preset_service import normalize_preset_payload
+    import json
+
+    # 1. 레거시 라벨·엣지 정규화 매핑 검증
+    assert normalize_legacy_node_label("Modal") == "Popup"
+    assert normalize_legacy_node_label("API") == "System"
+    assert normalize_legacy_node_label("UI_Element") == "Component"
+    assert normalize_legacy_edge_type("CONTAINS") == "Contains"
+    assert normalize_legacy_edge_type("HAS") == "Contains"
+    assert normalize_legacy_edge_type("RELATED") == "Transition"
+    assert normalize_legacy_edge_type("RETURN") == "Return"
+
+    # 2. 경로 기반('상점 화면 > 확인 버튼') 식별자 해석 검증
+    s_path = Mock()
+    r_path = Mock()
+    r_path.single.return_value = {
+        "matches": [
+            {
+                "id": "4:child:99",
+                "name": "확인 버튼",
+                "label": "Component",
+                "domain": "상점",
+                "parent_name": "상점 화면",
+                "exact_id": False,
+                "exact_scoped": True,
+                "exact_case": False,
+            }
+        ]
+    }
+    s_path.run.return_value = r_path
+    assert resolve_unique_node_id(s_path, "상점 화면 > 확인 버튼") == "4:child:99"
+
+    # 3. 프리셋 JSON 레거시 스키마 및 동일 스코프 중복 이름 호환 변환 검증
+    raw_nodes = [
+        {"id": "p1", "label": "Screen", "name": "상점 화면", "properties": {"domain": "상점"}},
+        {"id": "p2", "label": "Screen", "name": "제작 화면", "properties": {"domain": "제작"}},
+        # 서로 다른 부모(p1, p2) 밑의 동명 '확인 버튼'은 그대로 보존되어야 함
+        {"id": "c1", "label": "UI_Element", "name": "확인 버튼", "properties": {"checklist": [{"text": "터치 동작", "checked": True}]}},
+        {"id": "c2", "label": "UI_Element", "name": "확인 버튼", "properties": {}},
+        # 동일 도메인('상점') 루트의 동명 '공용 팝업' 2개는 #2로 자동 분리되어야 함
+        {"id": "m1", "label": "Modal", "name": "공용 팝업", "properties": {"domain": "상점"}},
+        {"id": "m2", "label": "Modal", "name": "공용 팝업", "properties": {"domain": "상점"}},
+        # 전역 배지의 boolean is_global은 문자열 'true'로 정규화되어야 함
+        {"id": "g1", "label": "Data", "name": "재화 소모", "properties": {"is_global": True}},
+    ]
+    raw_edges = [
+        {"source": "p1", "target": "c1", "type": "CONTAINS"},
+        {"source": "p2", "target": "c2", "type": "HAS"},
+        {"source": "m1", "target": "p1", "type": "RETURN", "properties": {}},
+    ]
+    norm_nodes, norm_edges, stats = normalize_preset_payload(raw_nodes, raw_edges)
+    by_id = {n["id"]: n for n in norm_nodes}
+    assert by_id["c1"]["label"] == "Component"
+    assert by_id["m1"]["label"] == "Popup"
+    assert by_id["c1"]["name"] == "확인 버튼" and by_id["c2"]["name"] == "확인 버튼"
+    assert by_id["m1"]["name"] == "공용 팝업" and by_id["m2"]["name"] == "공용 팝업 #2"
+    assert by_id["g1"]["properties"]["is_global"] == "true"
+    assert by_id["c1"]["properties"]["checklist"][0]["status"] == "Passed"
+    assert "checked" not in by_id["c1"]["properties"]["checklist"][0]
+    assert [e["type"] for e in norm_edges] == ["Contains", "Contains", "Return"]
+    assert norm_edges[2]["properties"]["weight"] == 0
+    assert stats["labels_migrated"] == 4
+    assert stats["edges_migrated"] == 3
+    assert stats["checklists_migrated"] == 1
+    assert stats["duplicate_names_resolved"] == 1
+
+    # 4. 실시간 Neo4j migrate_legacy_graph 실행 및 API 엔드포인트 검증
+    executed_writes = []
+    mig_session = Mock()
+
+    def _mig_run(query, **kw):
+        if "RETURN elementId(n) AS id, labels(n) AS labels" in query:
+            return [
+                {
+                    "id": "4:n:1",
+                    "labels": ["Modal"],
+                    "name": "보상 팝업",
+                    "props": {
+                        "domain": "전투",
+                        "is_global": False,
+                        "checklist": json.dumps([{"text": "닫기 동작", "checked": True}], ensure_ascii=False),
+                    },
+                    "parent_id": None,
+                },
+                {
+                    "id": "4:n:2",
+                    "labels": ["API"],
+                    "name": "보상 팝업",
+                    "props": {"domain": "전투"},
+                    "parent_id": None,
+                },
+            ]
+        if "RETURN elementId(r) AS id, type(r) AS rel_type" in query:
+            return [
+                {"id": "5:e:1", "rel_type": "HAS", "props": {"test_status": "Untested"}},
+            ]
+        executed_writes.append((query, kw))
+        return []
+
+    mig_session.run.side_effect = _mig_run
+    app.dependency_overrides[get_db] = lambda: mig_session
+    try:
+        with patch("main.create_auto_backup", return_value={"preset_id": "_autobackup_mig_test"}):
+            mig_resp = client.post("/api/graph/migrate-legacy", json={"dry_run": False})
+            assert mig_resp.status_code == 200
+            mig_data = mig_resp.json()
+            assert mig_data["backup_preset_id"] == "_autobackup_mig_test"
+            assert mig_data["labels_migrated"] == 2
+            assert mig_data["edges_migrated"] == 1
+            assert mig_data["checklists_migrated"] == 1
+            assert mig_data["duplicate_names_resolved"] == 1
+            assert len(executed_writes) >= 3
+    finally:
+        app.dependency_overrides.clear()
+
+
+

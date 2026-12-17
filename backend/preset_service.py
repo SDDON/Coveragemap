@@ -1,10 +1,18 @@
+import collections
 import os
 import re
 import json
 import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Set, Tuple
 from fastapi import HTTPException
-from graph_service import fetch_graph_from_neo4j, convert_to_response, serialize_props_for_neo4j
+from graph_service import (
+    fetch_graph_from_neo4j,
+    convert_to_response,
+    serialize_props_for_neo4j,
+    normalize_legacy_node_label,
+    normalize_legacy_edge_type,
+    _normalize_checklist_items,
+)
 from models import IDENTIFIER_PATTERN
 
 PRESETS_DIR = os.path.join(os.path.dirname(__file__), "presets")
@@ -460,8 +468,126 @@ def delete_preset(preset_id: str) -> Dict[str, Any]:
     }
 
 
+def normalize_preset_payload(
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
+    """
+    외부에서 가져오는 구버전 프리셋 JSON(Modal/API/UI_Element 라벨, 대문자 CONTAINS/HAS 엣지,
+    checked 불리언 체크리스트, Return weight 누락, 동일 스코프 중복 이름 등)을 현행 SSOT 스키마로 변환합니다.
+    """
+    stats = {
+        "labels_migrated": 0,
+        "edges_migrated": 0,
+        "checklists_migrated": 0,
+        "props_normalized": 0,
+        "duplicate_names_resolved": 0,
+    }
+
+    parent_by_child_id: Dict[str, str] = {}
+    norm_edges: List[Dict[str, Any]] = []
+    for raw_e in edges:
+        if not isinstance(raw_e, dict):
+            norm_edges.append(raw_e)
+            continue
+        e = dict(raw_e)
+        orig_type = str(e.get("type") or "Transition")
+        target_type = normalize_legacy_edge_type(orig_type)
+        if target_type != orig_type:
+            e["type"] = target_type
+            stats["edges_migrated"] += 1
+        else:
+            e["type"] = orig_type
+
+        e_props = dict(e.get("properties") or {})
+        if target_type == "Return" and e_props.get("weight") != 0:
+            e_props["weight"] = 0
+            e["properties"] = e_props
+            stats["props_normalized"] += 1
+
+        if target_type == "Contains":
+            src_k = str(e.get("source") or "").strip()
+            tgt_k = str(e.get("target") or "").strip()
+            if src_k and tgt_k and tgt_k not in parent_by_child_id:
+                parent_by_child_id[tgt_k] = src_k
+        norm_edges.append(e)
+
+    scope_seen_names: Dict[tuple, Set[str]] = collections.defaultdict(set)
+    norm_nodes: List[Dict[str, Any]] = []
+
+    for raw_n in nodes:
+        if not isinstance(raw_n, dict):
+            norm_nodes.append(raw_n)
+            continue
+        n = dict(raw_n)
+        orig_label = str(n.get("label") or "Node")
+        target_label = normalize_legacy_node_label(orig_label)
+        if target_label != orig_label:
+            n["label"] = target_label
+            stats["labels_migrated"] += 1
+        else:
+            n["label"] = orig_label
+
+        props = dict(n.get("properties") or {})
+        if isinstance(props.get("is_global"), bool):
+            props["is_global"] = "true" if props["is_global"] else "false"
+            stats["props_normalized"] += 1
+
+        raw_cl = props.get("checklist")
+        if isinstance(raw_cl, str):
+            try:
+                parsed = json.loads(raw_cl)
+                if isinstance(parsed, list):
+                    raw_cl = parsed
+            except Exception:
+                pass
+        if isinstance(raw_cl, list) and len(raw_cl) > 0:
+            needs_cl = any(
+                not isinstance(it, dict)
+                or "checked" in it
+                or not it.get("id")
+                or it.get("status") not in ("Untested", "Passed", "Failed", "Blocked")
+                for it in raw_cl
+            )
+            if needs_cl:
+                cleaned_cl = []
+                for it in _normalize_checklist_items(raw_cl):
+                    c_it = dict(it)
+                    c_it.pop("checked", None)
+                    cleaned_cl.append(c_it)
+                props["checklist"] = cleaned_cl
+                stats["checklists_migrated"] += 1
+
+        nid = str(n.get("id") or "").strip()
+        is_glob = str(props.get("is_global", "false")).lower() == "true"
+        parent_id = None if is_glob else parent_by_child_id.get(nid)
+        dom_low = str(props.get("domain") or "").strip().lower()
+        scope_key = ("global",) if is_glob else (("child", parent_id) if parent_id else ("root", dom_low))
+
+        curr_name = str(n.get("name") or nid).strip()
+        if curr_name:
+            used = scope_seen_names[scope_key]
+            if curr_name in used:
+                seq = 2
+                cand = f"{curr_name} #{seq}"
+                while cand in used:
+                    seq += 1
+                    cand = f"{curr_name} #{seq}"
+                used.add(cand)
+                n["name"] = cand
+                stats["duplicate_names_resolved"] += 1
+            else:
+                used.add(curr_name)
+
+        n["properties"] = props
+        norm_nodes.append(n)
+
+    stats["total_changes"] = sum(stats.values())
+    return norm_nodes, norm_edges, stats
+
+
 def import_preset_json(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """외부 프리셋 JSON 데이터를 검증 후 PRESETS_DIR에 새 프리셋 파일로 저장합니다."""
+    """외부 프리셋 JSON 데이터를 검증(및 선택적 레거시 스키마 정규화) 후 PRESETS_DIR에 새 프리셋 파일로 저장합니다."""
     ensure_presets_dir()
 
     raw_id = str(payload.get("id") or "").strip()
@@ -482,6 +608,10 @@ def import_preset_json(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"프리셋 노드 수가 허용 한도({MAX_PRESET_NODES}개)를 초과했습니다.")
     if len(edges) > MAX_PRESET_EDGES:
         raise HTTPException(status_code=400, detail=f"프리셋 엣지 수가 허용 한도({MAX_PRESET_EDGES}개)를 초과했습니다.")
+
+    migration_stats: Optional[Dict[str, int]] = None
+    if payload.get("normalize_legacy", True):
+        nodes, edges, migration_stats = normalize_preset_payload(nodes, edges)
 
     try:
         for n in nodes:
@@ -520,13 +650,16 @@ def import_preset_json(payload: Dict[str, Any]) -> Dict[str, Any]:
     with open(real_file, "w", encoding="utf-8") as f:
         f.write(serialized)
 
-    return {
+    res_body: Dict[str, Any] = {
         "status": "success",
         "preset_id": safe_id,
         "name": preset_data["name"],
         "node_count": len(nodes),
         "edge_count": len(edges),
     }
+    if migration_stats is not None:
+        res_body["migration"] = migration_stats
+    return res_body
 
 
 def prune_auto_backups(keep: int = AUTOBACKUP_KEEP) -> List[str]:

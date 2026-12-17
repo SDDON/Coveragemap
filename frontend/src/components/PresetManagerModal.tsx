@@ -37,6 +37,7 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
   const [saveName, setSaveName] = useState('');
   const [saveDesc, setSaveDesc] = useState('');
   const [saving, setSaving] = useState(false);
+  const [migrating, setMigrating] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const regularPresets = presets.filter((p) => !p.id.startsWith('_autobackup_'));
@@ -196,6 +197,36 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       setErrorMsg(message || t.preset.importFailed);
+    }
+  };
+
+  const handleMigrateLegacy = async () => {
+    try {
+      setMigrating(true);
+      setErrorMsg(null);
+      setSuccessMsg(null);
+      const res = await api.system.migrateLegacyGraph(false);
+      if (res.total_changes === 0) {
+        setSuccessMsg(t.preset.migrateNoChanges);
+      } else {
+        setSuccessMsg(
+          t.preset.migrateSuccess(
+            res.total_changes,
+            res.labels_migrated,
+            res.edges_migrated,
+            res.checklists_migrated,
+            res.duplicate_names_resolved,
+            res.backup_preset_id
+          )
+        );
+        onPresetLoaded();
+        await fetchPresets();
+      }
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      setErrorMsg(message || t.preset.migrateFailed);
+    } finally {
+      setMigrating(false);
     }
   };
 
@@ -500,7 +531,7 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
                 {t.preset.cleanLoadHint}
               </div>
             </div>
-            <div>
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -509,6 +540,26 @@ export const PresetManagerModal: React.FC<PresetManagerModalProps> = ({
                 style={{ display: 'none' }}
                 onChange={handleImportFile}
               />
+              <button
+                type="button"
+                data-testid="preset-migrate-btn"
+                title={t.preset.migrateTitle}
+                disabled={migrating}
+                onClick={handleMigrateLegacy}
+                style={{
+                  padding: '6px 12px',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  backgroundColor: '#eff6ff',
+                  color: '#1d4ed8',
+                  border: '1.5px solid #bfdbfe',
+                  borderRadius: '8px',
+                  cursor: migrating ? 'not-allowed' : 'pointer',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {migrating ? t.preset.migratingBtn : t.preset.migrateBtn}
+              </button>
               <button
                 type="button"
                 data-testid="preset-import-btn"

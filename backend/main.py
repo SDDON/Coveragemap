@@ -9,7 +9,8 @@ from models import (
     GraphResponse, NodeCreate, NodeUpdate, EdgeCreate, EdgeUpdate,
     PresetCreate, PresetImportRequest, ModifiedMark, NodeCloneRequest, NodeCloneResponse,
     NodePositionsBatchRequest,
-    BatchSubgraphRequest, BatchSubgraphResponse, BatchStatusRequest, BatchStatusResponse
+    BatchSubgraphRequest, BatchSubgraphResponse, BatchStatusRequest, BatchStatusResponse,
+    LegacyMigrationRequest, LegacyMigrationResponse
 )
 from graph_service import (
     fetch_graph_from_neo4j, process_graph, convert_to_response,
@@ -18,7 +19,8 @@ from graph_service import (
     get_impact_nodes, deserialize_props_from_neo4j,
     mark_node_modified, acknowledge_node_modification, get_node_statuses,
     clone_node_with_children, sanitize_node_properties, save_node_positions,
-    ELEMENT_ID_PATTERN, resolve_unique_node_id, batch_create_subgraph, batch_update_statuses
+    ELEMENT_ID_PATTERN, resolve_unique_node_id, batch_create_subgraph, batch_update_statuses,
+    migrate_legacy_graph
 )
 from preset_service import (
     list_presets, get_preset, load_preset_to_neo4j, save_current_graph_as_preset,
@@ -361,6 +363,27 @@ def api_batch_update_status(req: BatchStatusRequest, session = Depends(get_db)):
         return res
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+@app.post("/api/graph/migrate-legacy", response_model=LegacyMigrationResponse)
+def api_migrate_legacy_graph(body: Optional[LegacyMigrationRequest] = None, session = Depends(get_db)):
+    """
+    기존 저장된 Neo4j 그래프의 구버전 라벨(Modal/API/UI_Element), 대문자/레거시 관계 타입(CONTAINS/HAS/RELATED),
+    레거시 체크리스트 포맷(checked 불리언), 동일 스코프 중복 이름을 현행 규격으로 호환 변환합니다.
+    실제 변환이 발생할 때만 사전 자동 백업(_autobackup_)을 생성하여 데이터 유실을 방지합니다.
+    """
+    try:
+        dry_run = bool(body.dry_run) if body is not None else False
+        preview = migrate_legacy_graph(session, dry_run=True)
+        if dry_run or preview.get("total_changes", 0) == 0:
+            return preview
+
+        backup = create_auto_backup(session, "레거시 데이터 호환 변환 직전 자동 백업")
+        applied = migrate_legacy_graph(session, dry_run=False)
+        applied["backup_preset_id"] = backup.get("preset_id") if isinstance(backup, dict) else None
+        bump_graph_revision()
+        return applied
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -15,11 +15,35 @@ export function isContainsEdge(e: CoverageEdge): boolean {
 
 /**
  * Infers default edge type based on source/target node labels.
+ * - System 컨테이너에서 독립 리프 노드(Feature 등)로 드래그하거나 QuickConnect 초기 오픈(targetNode 미지정) 시에는 Contains 수납을 기본으로 유지합니다.
+ * - 단, 대상이 이미 부모/자식을 가진 외부 화면·컨테이너이거나 전역 배지(is_global)·Data 노드인 경우 Contains 제약으로 드래그가 차단되지 않도록 연동 흐름(Triggers 등)으로 자동 전환합니다.
  */
 export function getSmartDefaultEdgeType(sourceNode?: CoverageNode, targetNode?: CoverageNode): string {
   const sourceLabel = sourceNode?.data?.label;
   const targetLabel = targetNode?.data?.label;
-  if (sourceLabel === 'System' || sourceLabel === 'Category') return 'Contains';
+  const srcGlobal =
+    sourceNode?.data?.is_global === true ||
+    String(sourceNode?.data?.properties?.is_global ?? '').toLowerCase() === 'true';
+  const tgtGlobal =
+    targetNode?.data?.is_global === true ||
+    String(targetNode?.data?.properties?.is_global ?? '').toLowerCase() === 'true';
+
+  if (srcGlobal || tgtGlobal) {
+    return sourceLabel === 'TestCase' ? 'Tests' : 'Depends_On';
+  }
+  if (sourceLabel === 'System' || sourceLabel === 'Category') {
+    if (!targetNode) return 'Contains';
+    const canContainTarget =
+      !sourceNode?.parentId &&
+      !targetNode.parentId &&
+      !targetNode.data?.hasChildren &&
+      targetLabel !== 'Data' &&
+      targetLabel !== 'Screen' &&
+      targetLabel !== 'System';
+    return canContainTarget ? 'Contains' : 'Triggers';
+  }
+  if (sourceLabel === 'Data') return 'Displays';
+  if (targetLabel === 'Data' && sourceLabel && sourceLabel !== 'TestCase') return 'Triggers';
   if (sourceLabel === 'TestCase') return targetLabel === 'TestCase' ? 'Depends_On' : 'Tests';
   return 'Transition';
 }

@@ -2085,6 +2085,135 @@ test.describe('2026-10 Spec: Living TC State Engine', () => {
       expect(restored.y).toBe(expectedOriginalY[nid]);
     }
   });
+
+  test('Y. Scoped name uniqueness, System container outgoing Triggers drag, and 1-click legacy data migration', async ({ page, request }) => {
+    // 1. Seed 2 Screen containers ('상점 화면', '제작 화면') and 1 System container ('정산 시스템' containing '보상 계산')
+    //    Place containers at x = -650 (away from seed nodes at x >= 0) so no seed node overlaps parent headers
+    const batchRes = await request.post('/api/batch/subgraph', {
+      data: {
+        nodes: [
+          { ref: 'scr_shop', label: 'Screen', name: '상점 화면', domain: '상점', properties: { layout_x: -650, layout_y: 120 } },
+          { ref: 'btn_shop_ok', label: 'Component', name: '확인 버튼', domain: '상점', reuse_if_exists: false },
+          { ref: 'scr_craft', label: 'Screen', name: '제작 화면', domain: '성장', properties: { layout_x: 560, layout_y: 120 } },
+          { ref: 'btn_craft_ok', label: 'Component', name: '확인 버튼', domain: '성장', reuse_if_exists: false },
+          { ref: 'sys_settle', label: 'System', name: '정산 시스템', domain: '전투', properties: { layout_x: -650, layout_y: 640 } },
+          { ref: 'feat_calc', label: 'Feature', name: '보상 계산', domain: '전투' },
+          // Cross-domain root same name ('보상 정산' in 전투 vs 상점) -> allowed
+          { ref: 'root_reward_battle', label: 'Feature', name: '보상 정산', domain: '전투', reuse_if_exists: false, properties: { layout_x: 560, layout_y: 640 } },
+          { ref: 'root_reward_shop', label: 'Feature', name: '보상 정산', domain: '상점', reuse_if_exists: false, properties: { layout_x: 900, layout_y: 640 } },
+          // Legacy Modal label node for migration verification
+          { ref: 'legacy_modal', label: 'Modal', name: '구버전 알림 모달', domain: '상점', properties: { layout_x: 900, layout_y: 120 } },
+        ],
+        edges: [
+          { source: 'scr_shop', target: 'btn_shop_ok', type: 'Contains' },
+          { source: 'scr_craft', target: 'btn_craft_ok', type: 'Contains' },
+          { source: 'sys_settle', target: 'feat_calc', type: 'Contains' },
+        ],
+      },
+    });
+    expect(batchRes.ok()).toBeTruthy();
+    const batchBody = await batchRes.json();
+    expect(batchBody.nodes_created).toBe(9);
+    const idMap = batchBody.node_id_map as Record<string, string>;
+
+    // 2. Verify same-parent duplicate child name is rejected (400), and same-domain duplicate root name is rejected (400)
+    const dupChildRes = await request.post('/api/nodes', {
+      data: {
+        label: 'Component',
+        name: '확인 버튼',
+        parent_scope_id: idMap.scr_shop,
+        properties: { domain: '상점' },
+      },
+    });
+    expect(dupChildRes.status()).toBe(400);
+
+    const dupSameDomainRootRes = await request.post('/api/nodes', {
+      data: {
+        label: 'Popup',
+        name: '보상 정산',
+        properties: { domain: '전투' },
+      },
+    });
+    expect(dupSameDomainRootRes.status()).toBe(400);
+
+    // 3. Verify path-qualified edge creation ('상점 화면 > 확인 버튼' -> '구버전 알림 모달') resolves unambiguously
+    const pathEdgeRes = await request.post('/api/edges', {
+      data: {
+        source: '상점 화면 > 확인 버튼',
+        target: '구버전 알림 모달',
+        type: 'HAS',
+        test_status: 'Untested',
+        properties: {},
+      },
+    });
+    // Note: btn_shop_ok is already a child of scr_shop, so HAS (Contains) would hit Max Depth = 1; use RELATED (legacy Transition) instead!
+    expect(pathEdgeRes.status()).toBe(400);
+
+    const legacyRelEdgeRes = await request.post('/api/edges', {
+      data: {
+        source: '상점 화면 > 확인 버튼',
+        target: '구버전 알림 모달',
+        type: 'RELATED',
+        test_status: 'Untested',
+        properties: {},
+      },
+    });
+    expect(legacyRelEdgeRes.ok()).toBeTruthy();
+
+    // 4. Reload canvas and verify dragging from System container ('정산 시스템', which has children)
+    //    onto Screen container ('상점 화면', which has children) connects cleanly via 'Triggers' instead of being blocked!
+    const graphReload = page.waitForResponse(res => res.url().includes('/api/graph') && res.status() === 200);
+    await page.reload();
+    await graphReload;
+    await page.locator('button[title="Fit View"]').click().catch(() => {});
+    await page.waitForTimeout(400);
+
+    const sysHeaderBox = await nodeLocator(page, idMap.sys_settle).boundingBox();
+    const shopHeaderBox = await nodeLocator(page, idMap.scr_shop).boundingBox();
+    expect(sysHeaderBox).not.toBeNull();
+    expect(shopHeaderBox).not.toBeNull();
+
+    const createTriggersEdgeWait = page.waitForResponse(
+      res => res.url().includes('/api/edges') && res.request().method() === 'POST' && res.status() === 200
+    );
+    // Drag from top outer rim of System container to top header dropzone of Screen container
+    await page.mouse.move(sysHeaderBox!.x + sysHeaderBox!.width / 2, sysHeaderBox!.y - 4);
+    await page.mouse.down();
+    await page.mouse.move(shopHeaderBox!.x + shopHeaderBox!.width / 2, shopHeaderBox!.y + 40, { steps: 12 });
+    await page.mouse.up();
+    await createTriggersEdgeWait;
+
+    const graphAfterDrag = await (await request.get('/api/graph')).json();
+    const triggersEdge = graphAfterDrag.edges.find(
+      (e: { source: string; target: string; type: string }) =>
+        e.source === idMap.sys_settle && e.target === idMap.scr_shop
+    );
+    expect(triggersEdge).toBeDefined();
+    expect(triggersEdge.type).toBe('Triggers');
+
+    // 5. Open Presets modal and click '🔄 레거시 호환 변환' (preset-migrate-btn) -> Modal -> Popup & RELATED -> Transition
+    await page.getByRole('button', { name: /Presets/i }).click();
+    const migrateBtn = page.getByTestId('preset-migrate-btn');
+    await expect(migrateBtn).toBeVisible();
+
+    const migrateRespWait = page.waitForResponse(
+      res => res.url().includes('/api/graph/migrate-legacy') && res.status() === 200
+    );
+    await migrateBtn.click();
+    const migrateResp = await migrateRespWait;
+    const migrateJson = await migrateResp.json();
+    expect(migrateJson.labels_migrated).toBeGreaterThanOrEqual(1);
+    expect(migrateJson.edges_migrated).toBeGreaterThanOrEqual(1);
+    expect(migrateJson.backup_preset_id).toContain('_autobackup_');
+
+    const graphAfterMigrate = await (await request.get('/api/graph')).json();
+    const migratedPopup = graphAfterMigrate.nodes.find((n: { id: string }) => n.id === idMap.legacy_modal);
+    expect(migratedPopup.label).toBe('Popup');
+    const migratedEdge = graphAfterMigrate.edges.find(
+      (e: { source: string; target: string }) => e.source === idMap.btn_shop_ok && e.target === idMap.legacy_modal
+    );
+    expect(migratedEdge.type).toBe('Transition');
+  });
 });
 
 

@@ -40,6 +40,7 @@ ALL_TOOLS = [
     ("save_preset", {"preset_id": "my_preset", "name": "My Preset"}),
     ("batch_create_subgraph", {"nodes": [{"name": "A1", "label": "Screen"}]}),
     ("batch_mark_status", {"target_ids": ["A1"], "status": "Passed"}),
+    ("migrate_legacy_data", {"dry_run": True}),
 ]
 
 MUTATING_TOOLS = [
@@ -49,6 +50,7 @@ MUTATING_TOOLS = [
     ("batch_create_subgraph", {"nodes": [{"name": "A1", "label": "Screen"}]}),
     ("mark_status", {"target_type": "node", "target_id": "n1", "status": "Passed"}),
     ("batch_mark_status", {"target_ids": ["A1"], "status": "Passed"}),
+    ("migrate_legacy_data", {"dry_run": False}),
     ("delete_node", {"node_id": "n1"}),
     ("delete_edge", {"edge_id": "e1"}),
     ("mark_node_modified", {"node_id": "n1"}),
@@ -411,7 +413,8 @@ def test_batch_subgraph_status_domain_filters_and_ssot_schemas():
     # 2. Official 9 node labels & 7 edge types in tool schemas (Popup included, legacy Modal excluded)
     tools = asyncio.run(server.list_tools())
     tool_map = {t.name: t for t in tools}
-    assert len(tool_map) == 24
+    assert len(tool_map) == 25
+    assert "migrate_legacy_data" in tool_map
     create_node_label_desc = tool_map["create_node"].inputSchema["properties"]["label"]["description"]
     assert "Popup" in create_node_label_desc
     assert "Modal" not in create_node_label_desc
@@ -495,6 +498,19 @@ def test_batch_subgraph_status_domain_filters_and_ssot_schemas():
                 "updated_edges": 0,
                 "results": [],
             }
+        if method == "POST" and path == "/api/graph/migrate-legacy":
+            return {
+                "status": "success",
+                "dry_run": bool(body.get("dry_run")),
+                "backup_preset_id": "_autobackup_123",
+                "labels_migrated": 2,
+                "edges_migrated": 1,
+                "checklists_migrated": 1,
+                "props_normalized": 0,
+                "duplicate_names_resolved": 1,
+                "total_changes": 5,
+                "details": ["노드 라벨 변환: '구형 팝업' (Modal → Popup)"],
+            }
         if method == "POST" and path == "/api/edges":
             return "e_new"
         return {}
@@ -566,6 +582,11 @@ def test_batch_subgraph_status_domain_filters_and_ssot_schemas():
         res_audit_dom = asyncio.run(server.call_tool("audit_cross_cutting", {"aspect": "다국어", "domain": "전투"}))
         assert "[도메인: 전투]" in res_audit_dom[0].text
         assert any("domain=%EC%A0%84%ED%88%AC" in c[1] for c in recorded_calls if "audit-cross-cutting" in c[1])
+
+        # 8. migrate_legacy_data MCP tool formatting
+        res_mig = asyncio.run(server.call_tool("migrate_legacy_data", {"dry_run": False}))
+        assert "레거시 데이터 호환 변환 완료 (총 5건)" in res_mig[0].text
+        assert "_autobackup_123" in res_mig[0].text
 
 
 if __name__ == "__main__":
