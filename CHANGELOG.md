@@ -5,6 +5,46 @@
 
 ---
 
+## [v0.6.1] - 2026-12-24
+### Changed & Security
+- **프론트엔드 빌드·린트 스택 최신화 (Vite 8 + ESLint 10 Flat Config)**:
+  - `vite`를 `v8.4` (Rolldown 번들러)로, `@vitejs/plugin-react`를 `v6.4`로 업그레이드하여 프로덕션 빌드 속도를 약 8배 단축하고 `npm audit` 취약점 17건을 **0건**으로 해소했습니다.
+  - 지원 종료된 `eslint@8` 및 `.eslintrc.cjs`를 제거하고 `eslint@10` + `typescript-eslint@8` 기반 Flat Config(`frontend/eslint.config.js`)로 전환했으며, 프론트엔드 내 미사용 `@playwright/test` 중복 의존성을 제거했습니다.
+- **백엔드·MCP Python 의존성 정리 (`uv` PEP 735 그룹 분리)**:
+  - 프로덕션 런타임에서 사용하지 않는 테스트 전용 `httpx`를 `backend/pyproject.toml`의 `[dependency-groups] dev`로 분리하고 누락되어 있던 `pytest`/`httpx2` 개발 의존성을 명시했습니다.
+  - `mcp_server`의 MCP SDK 호환 범위(`mcp>=1.27.0,<2.0.0`) 고정 및 `backend`/`mcp_server` 잠금 파일을 최신 버전으로 갱신했습니다.
+- **문서 현행화**:
+  - `README.md`, `USAGE.md`, `CHANGELOG.md`(및 인앱 변경 이력), `.env.example`, `AI_IMPLEMENTATION_SPEC.md`, `AGENTS.md`, `UI_UX_DESIGN_SYSTEM.md`를 현행 코드·API·정책 규칙 기준으로 일괄 동기화했습니다.
+
+---
+
+## [v0.6.0] - 2026-12-17
+### Added & Changed
+- **토폴로지 인식 도메인 컴팩트 임시 뷰 (`🧩 컴팩트 배치 ON` / `🗺️ 원본 위치`)**:
+  - 도메인 칩 선택 시 원본 DB 영속 좌표(`layout_x`, `layout_y`)를 변경하지 않고, 도메인 내부 연관 클러스터 우선 배치 + 독립 노드 다열 그리드로 한 화면에 모아 보여주는 비파괴 임시 뷰 및 원본 위치 100% 복원 기능을 추가했습니다.
+- **스코프 단위 이름 유일성 정책 및 원클릭 레거시 데이터 호환 변환 (`🔄 레거시 호환 변환`)**:
+  - 자식 노드는 동일 부모 컨테이너 내부에서만, 최상위 루트 노드는 동일 도메인 내에서만 중복 이름을 차단하도록 정교화하여 타 화면/타 도메인의 동명 요소 생성을 허용하고 `부모명 > 자식명` 경로 탐색을 지원합니다.
+  - 기존 저장 데이터의 구버전 라벨(`Modal`→`Popup` 등), 대문자/레거시 관계 타입, 구형 체크리스트 및 동일 스코프 중복 이름을 자동 백업 후 현행 규격으로 무손실 변환하는 `POST /api/graph/migrate-legacy` 및 프리셋 모달 변환 버튼을 추가했습니다.
+- **MCP 대량 구축·일괄 상태 마킹 가속 (`batch_create_subgraph`, `batch_mark_status`)**:
+  - 다수 노드·엣지를 단 1회 호출로 생성·연결하고 기존 허브/배지를 재사용하는 배치 API 및 HTTP Keep-Alive 커넥션 풀링을 도입하여 총 25종 MCP 도구 체계를 완성했습니다.
+- **오프라인 구동 및 프라이버시 강화**:
+  - 사내 폐쇄망/DLP 환경을 위해 외부 Google Fonts CDN 요청을 완전히 제거하고 Docker Neo4j 사용량 텔레메트리 전송을 비활성화했습니다.
+
+---
+
+## [v0.5.2] - 2026-11-12
+### Added, Changed & Security
+- **빠른 찾기 (`🔍 찾기` / `Ctrl+F`) 및 상태별 트리아지 드로어**:
+  - 노드 및 엣지 속성(`action` 트리거 포함) 통합 검색과 함께 `✨ 변경됨` / `🔴 Failed` / `🟡 Blocked` / `🟢 Passed` / `⚪ Untested` 상태별 모아보기 드로어 및 카메라 즉시 이동(Fly-to)을 추가했습니다.
+- **Inspector `🔗 연결 (In · Out)` 서브탭 및 간선 방향 반전 (`⇄`)**:
+  - 선택한 노드의 진입/진출 연결 목록 조회·상태 변경·점프 서브탭과, 연결선의 유형·액션·상태를 유지한 채 출발↔도착을 뒤집는 `⇄ 방향 반전` 기능을 추가했습니다.
+- **레이아웃·접힘 영속화, Redo(`Ctrl+Y`), `Ctrl+C/V` 복제 및 `📋 QA 요약 리포트 복사`**:
+  - 루트 노드 드래그 좌표(`layout_x`, `layout_y`) 및 부모 접힘 상태(`is_collapsed`) DB 영속화, `Ctrl+Y`/`Ctrl+Shift+Z` Redo, `Ctrl+C`/`Ctrl+V` 서브그래프 복제 단축키, 마크다운 QA 요약 리포트 클립보드 복사, 프리셋 JSON 가져오기/내보내기/삭제 및 MCP 변경 자동 감지(`graph_revision`)를 구현했습니다.
+- **보안 하드닝 및 미사용 필드 정리**:
+  - 로컬 루프백/환경변수 기반 CORS 제한, HTTP 보안 응답 헤더, `/api/dev/reset-seed` 개발 환경 게이트(`ENABLE_DEV_ENDPOINTS`), `check_policy.py` 시크릿/비허용 프리셋 유출 차단 가드를 추가하고 미사용 `issue_link` 필드를 제거했습니다.
+
+---
+
 ## [v0.5.1] - 2026-10-27
 ### Changed & Fixed
 - **반화면(960×1080) 반응형 상단 HUD 배치 정책**:

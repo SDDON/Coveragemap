@@ -122,7 +122,7 @@ flowchart TD
 ### 3.4. UI 문자열 중앙화 (단일 한국어 로케일)
 UI 문자열은 `frontend/src/locales/koKR.ts` 한 곳에서 관리하며 `t`(= `I18N_LOCALES.koKR`)로 참조합니다. **한국어만 유지**하며, 영어 로케일(enUS)은 필요해지면 같은 구조의 파일을 추가해 확장합니다.
 
-- `frontend/src` 전체(`locales/` 제외)에서 한글 UI 문자열 하드코딩이 Tier 1 규칙 6으로 차단됩니다. (주석은 허용)
+- `frontend/src` 전체(`locales/` 제외)에서 한글 UI 문자열 하드코딩이 Tier 1 규칙 7로 차단됩니다. (주석은 허용)
 - 4단계 상태 라벨은 `t.status.{Untested|Passed|Failed|Blocked}`를 사용합니다.
 
 ### 3.5. TestCase 모델링 및 연쇄 상태 전파 규격 (TestCase Modeling & State Propagation)
@@ -305,17 +305,19 @@ graph LR
 
 ### Tier 1: 정적 정책 검사기 (Static Policy Checker)
 - 실행 명령: `python scripts/check_policy.py`
-- 자동 검출 항목:
-  1. CSS 및 TSX 내 하드코딩된 숫자 z-index(`z-index: \d{2,}`) 사용 여부 (CSS 토큰 강제).
-  2. TSX 파일 내 인라인 `opacity` 조작 여부 (CSS Focus+Context 강제).
-  3. 구버전 포트 `8001` 잔존 여부 (`8190` 및 환경변수 사용 강제).
+- 자동 검출 항목 (8대 규칙):
+  1. CSS 및 TSX 내 하드코딩된 숫자 z-index(`z-index: -?\d+`, `zIndex`) 사용 여부 (`var(--z-*)` CSS 토큰 강제).
+  2. TSX 파일 내 인라인 `opacity` / `boxShadow` 조작 여부 (Focus+Context 순수 CSS & Zero-JS Styling 강제).
+  3. 구버전 포트 `8001` 잔존 여부 및 환경변수 폴백 없는 `8190` 하드코딩 여부 (`8190` 및 환경변수 사용 강제).
   4. `.halo-handle`의 z-index가 `var(--z-canvas-bg)`(0) 이하인지 (Halo 핸들 격리).
-  5. E2E의 모든 `test.skip`/`test.fixme` 바로 윗줄에 `// SKIP-REASON: <사유>` 주석이 있는지.
-  6. `frontend/src`(`locales/` 제외)에 한글 UI 문자열 하드코딩이 없는지.
+  5. 노드/부모 컨테이너 스타일에 `transform: scale(...)`이 사용되었는지 (Subflow 좌표계 보호).
+  6. E2E의 모든 `test.skip`/`test.fixme` 바로 윗줄에 `// SKIP-REASON: <사유>` 주석이 있는지.
+  7. `frontend/src`(`locales/` 제외)에 한글 UI 문자열 하드코딩이 없는지.
+  8. Git 추적 파일 내 비허용 프리셋 JSON, `.env`/API 키 유출 패턴, 비-noreply Git 이메일 또는 외부 CDN/폰트(`@import http(s)://`) 요청이 없는지.
 
 ### Tier 2: 자동화 테스트 (pytest + Playwright)
-- 백엔드 단위 테스트: `cd backend; uv run pytest -q` (실패 0건 필수. 수동 실행용 `test_e2e*.py`는 `conftest.py`에서 수집 제외)
-- E2E: `cd e2e-tests; npm test` (실패 0건 필수. skip은 Tier 1 규칙 5의 사유 주석이 있어야 함)
+- 백엔드 및 MCP 단위 테스트: `cd backend; uv run pytest -q` 및 `cd mcp_server; uv run pytest -q` (실패 0건 필수. 수동 실행용 `test_e2e*.py`는 `conftest.py`에서 수집 제외)
+- E2E: `cd e2e-tests; npm test` (실패 0건 필수. skip은 Tier 1 규칙 6의 사유 주석이 있어야 함)
 - 완료 보고에는 실제 로그의 passed/failed/skipped 수치를 그대로 인용합니다.
 - 캔버스 렌더링, 딤 클래스 부여 여부, 노드/엣지 CRUD, 툴팁 표시 및 오버랩 방지 검증.
 

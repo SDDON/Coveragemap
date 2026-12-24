@@ -46,8 +46,8 @@ classDiagram
     class DependencyBadge {
         <<Pill Badge>>
         +String name (e.g., LangKey)
-        +String test_status (Passed, Failed, Untested)
-        +Map properties (description, issue_link)
+        +String test_status (Untested, Passed, Failed, Blocked)
+        +List~ChecklistItem~ checklist
     }
 
     Graph *-- ParentNode

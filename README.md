@@ -62,19 +62,24 @@ flowchart LR
   end
 
   Client <-->|"REST JSON"| Server
-  Agent <-->|"Graph Query / Mutation"| DB
+  Agent <-->|"REST JSON"| Server
   Server <-->|"Bolt Protocol"| DB
 ```
 
-* **Data Layer**: Neo4j (Docker 컨테이너 및 Windows 네이티브 바이너리 이중 환경 지원)
-* **Backend**: Python, FastAPI (표준 포트 `8190`), NetworkX, `uv`
-* **Frontend**: React 18, `@xyflow/react`, ELK.js, Vite, TypeScript
-* **AI Agent Interop**: Model Context Protocol (`mcp_server/server.py`)
-* **Verification**: 3-Tier 검증 파이프라인 (`scripts/check_policy.py` 정적 정책 검사 + Pytest + Playwright E2E)
+* **Data Layer**: Neo4j 5.26+ (Docker 컨테이너 및 Windows 네이티브 바이너리 이중 환경 지원)
+* **Backend**: Python 3.10+, FastAPI (표준 포트 `8190`), NetworkX, `uv`
+* **Frontend**: React 18, `@xyflow/react`, ELK.js, Vite 8, ESLint 10 (Flat Config), TypeScript
+* **AI Agent Interop**: Model Context Protocol (`mcp_server/server.py`, 25종 QA 그래프 도구)
+* **Verification**: 3-Tier 검증 파이프라인 (`scripts/check_policy.py` 8대 정적 정책 검사 + Pytest + Playwright E2E)
 
 ---
 
 ## 4. 실행 방법 (Quick Start)
+
+### 사전 요구사항 (Prerequisites)
+* **Node.js**: `^20.19.0` 또는 `>=22.13.0` (`24+` 포함 — Vite 8 / ESLint 10 요구 버전)
+* **Python**: `>=3.10` 및 [`uv`](https://docs.astral.sh/uv/) 패키지 매니저
+* **Neo4j**: `5.26+` (Docker Desktop/Engine 또는 Windows 로컬 바이너리)
 
 ### 1) 데이터베이스 실행 (Neo4j)
 프로젝트 루트의 `run_db.bat`을 실행하면 시스템 환경변수(`NEO4J_HOME`), `PATH`, 또는 로컬 드라이브의 Neo4j를 자동 감지하여 기동합니다. (Docker 사용 시 아래 명령어로 실행 가능)
@@ -83,34 +88,38 @@ docker compose up -d neo4j
 ```
 
 ### 2) 백엔드 실행 (FastAPI, Port `8190`)
-프로젝트 루트의 `run_backend.bat`을 실행하거나 아래 명령어를 입력합니다.
+프로젝트 루트의 `run_backend.bat`을 실행하거나 아래 명령어를 입력합니다 (`uv run` 실행 시 가상환경 및 의존성이 자동 동기화됩니다).
 ```powershell
 cd backend
 uv run uvicorn main:app --reload --port 8190
 ```
 
-### 3) 프론트엔드 실행 (React + Vite)
+### 3) 프론트엔드 실행 (React + Vite 8)
 ```powershell
 cd frontend
+npm install   # 최초 1회 또는 의존성 변경 시
 npm run dev
 ```
 
 ### 4) 검증 파이프라인 실행 (Tests & Policy Check)
 ```powershell
-# Tier 1: 아키텍처/스타일/다국어 정적 정책 검증
+# Tier 1: 아키텍처/스타일/다국어/보안 8대 정적 정책 검증
 python scripts/check_policy.py
 
-# Tier 2: 백엔드 단위 테스트 및 E2E 테스트
+# Tier 2: 백엔드·MCP 단위 테스트 및 Playwright E2E 테스트
 cd backend && uv run pytest -q
-cd e2e-tests && npm test
+cd ../mcp_server && uv run pytest -q
+cd ../e2e-tests && npm install && npm test
 ```
 
 ---
 
 ## 5. 문서 가이드 (Documentation Index)
 
-세부 구현 규격과 버전별 기능 변경 이력은 아래 문서에서 관리됩니다.
+세부 사용 매뉴얼, 구현 규격 및 버전별 기능 변경 이력은 아래 문서에서 관리됩니다.
 
+* **[USAGE.md](USAGE.md)**: 실행·단축키·도메인 필터·체크리스트·프리셋 관리·REST API 전체 매뉴얼
+* **[mcp_server/README.md](mcp_server/README.md)**: AI 코파일럿 연동용 25종 MCP 도구 레퍼런스 및 설정 예시
 * **[AI_IMPLEMENTATION_SPEC.md](AI_IMPLEMENTATION_SPEC.md)**: 상태 전파 규칙, Z-Index 12단계 토큰, Focus+Context CSS 정책 등 핵심 불변 명세 (SSOT)
 * **[UI_UX_DESIGN_SYSTEM.md](UI_UX_DESIGN_SYSTEM.md)**: 컬러 시스템, 노드/간선 시각 계층 및 인터랙션 디자인 가이드
 * **[docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md](docs/TESTCASE_MODELING_AND_STATE_PROPAGATION.md)**: 3계층 모델링 가이드 및 상태 합성/전파 상세 명세

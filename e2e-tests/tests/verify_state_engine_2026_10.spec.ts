@@ -334,13 +334,14 @@ test.describe('2026-10 Spec: Living TC State Engine', () => {
     const settingsCustom = nodeLocator(page, ids.settings).locator('.custom-node');
     await expect(sysCustom).toBeVisible();
     await expect(settingsCustom).toBeVisible();
+    await page.waitForTimeout(500);
     const sysBox = await sysCustom.boundingBox();
     const settingsBox = await settingsCustom.boundingBox();
     expect(sysBox).not.toBeNull();
     expect(settingsBox).not.toBeNull();
 
     const graphRefresh2 = page.waitForResponse(res => res.url().includes('/api/graph') && res.status() === 200);
-    await page.mouse.move(sysBox!.x + sysBox!.width / 2, sysBox!.y + sysBox!.height + 4);
+    await page.mouse.move(sysBox!.x - 4, sysBox!.y + sysBox!.height / 2);
     await page.mouse.down();
     await page.mouse.move(settingsBox!.x + settingsBox!.width / 2, settingsBox!.y + settingsBox!.height / 2, { steps: 10 });
     await page.mouse.up();

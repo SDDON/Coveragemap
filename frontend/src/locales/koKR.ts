@@ -393,6 +393,36 @@ export const koKR = {
     changelogIntro: '버전별 주요 아키텍처 및 UI/UX 개선 내역입니다. 상세 내역은 프로젝트 루트의 CHANGELOG.md 파일에서도 확인할 수 있습니다.',
     changelogEntries: [
       {
+        version: 'v0.6.1',
+        date: '2026-12-24',
+        title: 'Vite 8 · ESLint 10 Flat Config 전환 · 의존성 최신화 및 문서 정합성 동기화',
+        items: [
+          'Vite 8(Rolldown) 및 ESLint 10 Flat Config 전환으로 프론트엔드 취약점 0건 달성 및 빌드 속도 약 8배 개선',
+          '백엔드·MCP Python 의존성의 런타임/개발(PEP 735 dev) 그룹 분리, 누락 테스트 의존성 보강 및 최신 잠금 파일 갱신',
+          'README·USAGE·CHANGELOG·명세서 전반의 요구 환경, 신규 기능 및 전체 REST API 레퍼런스 현행화',
+        ],
+      },
+      {
+        version: 'v0.6.0',
+        date: '2026-12-17',
+        title: '도메인 컴팩트 임시 뷰 · 스코프 이름 유일성 · 레거시 호환 변환 & MCP 배치 도구',
+        items: [
+          '원본 좌표를 보존한 채 도메인 내부 연관 클러스터 우선 + 다열 그리드로 모아보는 도메인 컴팩트 임시 뷰(🧩 컴팩트 배치) 추가',
+          '동일 부모/동일 도메인 단위 이름 유일성 정책 정교화 및 구버전 데이터 원클릭 레거시 호환 변환(🔄) 지원',
+          'MCP 서브그래프 일괄 생성(batch_create_subgraph)·상태 일괄 마킹(batch_mark_status) 추가 및 외부 CDN 제거 오프라인 강화',
+        ],
+      },
+      {
+        version: 'v0.5.2',
+        date: '2026-11-12',
+        title: '빠른 찾기/트리아지 드로어 · In/Out 연결 탭 · 레이아웃 영속화 · QA 리포트 & 보안 강화',
+        items: [
+          '빠른 찾기(Ctrl+F) 및 상태별(변경됨/Failed/Blocked/Passed/Untested) 트리아지 드로어와 원클릭 QA 요약 리포트 복사 추가',
+          '노드 편집 내 In/Out 연결 서브탭, 간선 방향 반전(⇄), Redo(Ctrl+Y), Ctrl+C/V 노드 복제 및 수동 배치/접힘 영속화 구현',
+          '프리셋 JSON 가져오기/내보내기/삭제, MCP 외부 변경 자동 동기화 및 API 보안 헤더·CORS·유출 방지 가드 강화',
+        ],
+      },
+      {
         version: 'v0.5.1',
         date: '2026-10-27',
         title: '반화면(960×1080) 반응형 상단 HUD · 인라인 도움말 · 노드 생성 버그 수정',
