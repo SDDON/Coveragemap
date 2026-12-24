@@ -243,6 +243,7 @@ test.describe('Phase 0 Improvements Verification (Track 1 ~ Track 2)', () => {
       const matched = g.edges.find((e: any) => e.action === 'Open Settings');
       return matched ? `${matched.source}->${matched.target}:${matched.test_status}` : '';
     }).toBe(`${ids.settings}->${ids.root}:Passed`);
+    await expect(edgeLocator).toHaveCount(0);
 
     // Ensure focus is not inside an input before pressing Ctrl+Z / Ctrl+Y
     await page.locator('.react-flow__pane').focus().catch(() => {});

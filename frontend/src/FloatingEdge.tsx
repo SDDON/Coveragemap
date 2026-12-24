@@ -64,9 +64,9 @@ function FloatingEdge({
   const edgeData = data as CoverageEdgeData | undefined;
   const pathOffset = edgeData?.pathOffset || 0;
   
-  let edgePath = '';
-  let labelX = 0;
-  let labelY = 0;
+  let edgePath: string;
+  let labelX: number;
+  let labelY: number;
 
   if (pathOffset === 0) {
     // 단방향 엣지: 기본 베지어 곡선 (테두리간 최단경로 느낌)

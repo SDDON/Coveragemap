@@ -2054,6 +2054,7 @@ test.describe('2026-10 Spec: Living TC State Engine', () => {
     const isolateToggleBtn = domainBar.locator('.domain-isolate-toggle-btn');
     await isolateToggleBtn.click();
     await expect(page.locator('.react-flow')).toHaveClass(/\bdomain-isolated\b/);
+    await page.waitForTimeout(500);
     await selectNode(page, a1Id);
     await expect(nodeLocator(page, hubId)).toHaveCSS('opacity', '0');
     await expect(fanoutEdgeEl).toHaveCSS('opacity', '0');

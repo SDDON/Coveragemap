@@ -320,6 +320,8 @@ test.describe('F4: Graph Editing (Nodes & Edges)', () => {
 
   // 실제 사용자 흐름으로 엣지 생성: 소스 노드 외곽(Halo 핸들, 바깥 4px)에서 드래그 → 대상 노드 중앙에서 놓기
   const dragConnect = async (page: import('@playwright/test').Page, sourceId: string, targetId: string) => {
+    await page.locator('button[title="Fit View"]').click().catch(() => {});
+    await page.waitForTimeout(350);
     const sb = await page.locator(`.react-flow__node[data-id="${sourceId}"]`).boundingBox();
     const tb = await page.locator(`.react-flow__node[data-id="${targetId}"]`).boundingBox();
     if (!sb || !tb) throw new Error('node bounding box not found');

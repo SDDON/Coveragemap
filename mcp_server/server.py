@@ -5,7 +5,6 @@
 import atexit
 import os
 import json
-import sys
 import urllib.parse
 import httpx
 from mcp.server.lowlevel import Server
