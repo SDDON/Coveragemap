@@ -11,7 +11,10 @@ RETRY_DELAY = 2
 def get_driver():
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            driver = GraphDatabase.driver(URI, auth=AUTH)
+            try:
+                driver = GraphDatabase.driver(URI, auth=AUTH, notifications_min_severity="OFF")
+            except TypeError:
+                driver = GraphDatabase.driver(URI, auth=AUTH)
             # Verify connectivity
             driver.verify_connectivity()
             print(f"Connected to Neo4j successfully on attempt {attempt}")

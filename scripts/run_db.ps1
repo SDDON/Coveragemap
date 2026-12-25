@@ -138,7 +138,7 @@ if (-not $alreadySaved -and $neo4jHome) {
 
 Write-Host "[OK] Neo4j 실행 파일 발견: $neo4jBin" -ForegroundColor Green
 
-# 6. 사내 보안 하드닝: Neo4j 익명 사용 통계(UDC Telemetry -> udc.neo4j.org) 자동 비활성화
+# 6. 사내 보안 하드닝: Neo4j 익명 사용 통계(UDC Telemetry -> udc.neo4j.org) 자동 비활성화 및 CVE-2026-114938 JVM 완화 플래그 적용
 $resolvedHomeForConf = $neo4jHome
 if (-not $resolvedHomeForConf -and $neo4jBin) {
     $binParent = Split-Path -Parent $neo4jBin
@@ -153,21 +153,34 @@ if ($resolvedHomeForConf) {
     if (Test-Path $neo4jConfPath) {
         try {
             $confRaw = Get-Content -Path $neo4jConfPath -Raw -Encoding UTF8 -ErrorAction Stop
-            if ($confRaw -notmatch '(?m)^\s*dbms\.usage_report\.enabled\s*=\s*false\b') {
-                if ($confRaw -match '(?m)^\s*#?\s*dbms\.usage_report\.enabled\s*=\s*(true|false)\b') {
+            $confUpdated = $confRaw
+            $confChanged = $false
+
+            if ($confUpdated -notmatch '(?m)^\s*dbms\.usage_report\.enabled\s*=\s*false\b') {
+                if ($confUpdated -match '(?m)^\s*#?\s*dbms\.usage_report\.enabled\s*=\s*(true|false)\b') {
                     $confUpdated = [regex]::Replace(
-                        $confRaw,
+                        $confUpdated,
                         '(?m)^\s*#?\s*dbms\.usage_report\.enabled\s*=\s*(true|false)\b',
                         'dbms.usage_report.enabled=false'
                     )
                 } else {
-                    $confUpdated = $confRaw.TrimEnd() + "`r`ndbms.usage_report.enabled=false`r`n"
+                    $confUpdated = $confUpdated.TrimEnd() + "`r`ndbms.usage_report.enabled=false`r`n"
                 }
-                [System.IO.File]::WriteAllText($neo4jConfPath, $confUpdated, (New-Object System.Text.UTF8Encoding($false)))
+                $confChanged = $true
                 Write-Host "[SECURITY] neo4j.conf 익명 통계 전송 비활성화 적용됨 (dbms.usage_report.enabled=false)" -ForegroundColor Green
             }
+
+            if ($confUpdated -notmatch '(?m)^\s*server\.jvm\.additional\s*=\s*-XX:-UseBASE64Intrinsics\b') {
+                $confUpdated = $confUpdated.TrimEnd() + "`r`nserver.jvm.additional=-XX:-UseBASE64Intrinsics`r`n"
+                $confChanged = $true
+                Write-Host "[SECURITY] neo4j.conf CVE-2026-114938 완화 JVM 플래그 적용됨 (-XX:-UseBASE64Intrinsics)" -ForegroundColor Green
+            }
+
+            if ($confChanged) {
+                [System.IO.File]::WriteAllText($neo4jConfPath, $confUpdated, (New-Object System.Text.UTF8Encoding($false)))
+            }
         } catch {
-            Write-Host "[WARN] neo4j.conf 자동 보안 설정 갱신 실패 (관리자 권한 또는 수동 확인 권장: dbms.usage_report.enabled=false): $_" -ForegroundColor Yellow
+            Write-Host "[WARN] neo4j.conf 자동 보안 설정 갱신 실패 (관리자 권한 또는 수동 확인 권장: dbms.usage_report.enabled=false, server.jvm.additional=-XX:-UseBASE64Intrinsics): $_" -ForegroundColor Yellow
         }
     }
 }
